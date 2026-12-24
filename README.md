@@ -2,11 +2,34 @@
 
 Norain 是用 Go 编写的跨平台网络工具，面向 Windows 和 Linux。当前候选版本为 `1.0.0-rc1`，正式版需另行验收。
 
+## 一键安装
+
+[**下载 Windows x64 图形安装器**](https://github.com/Umpluviel/norain/releases/download/1.0.0-rc1/norain-1.0.0-rc1-windows-amd64-setup.exe)　·　[Linux x64 离线安装器](https://github.com/Umpluviel/norain/releases/download/1.0.0-rc1/norain-1.0.0-rc1-linux-amd64.run)　·　[安装器 SHA-256](https://github.com/Umpluviel/norain/releases/download/1.0.0-rc1/SHA256SUMS-installers)　·　[原版便携包](https://github.com/Umpluviel/norain/releases/tag/1.0.0-rc1)
+
+**Windows**　双击安装器，勾选客户端、服务端或双角色程序。首次安装默认勾选三个组件和当前用户 PATH，登录自启默认关闭。安装完成后可点 **启动设置**，也可在新终端输入 `norain-settings`。再次双击同版安装器可更改组件或卸载。
+
+| Windows 登录选项 | 下次登录时的行为 |
+|---|---|
+| 仅勾选登录自启 | 只打开本机 Web 控制台。服务端默认关闭 GUI，建议选客户端或双角色版 |
+| 自动代理 | 在 `127.0.0.1` 开启 HTTP CONNECT 代理，限一个指定目标。系统代理保持原设置 |
+| 自动组网 | 用已有客户端身份启动节点并连接指定的本机或局域网对端 |
+| 静默启动 | 配合代理或组网使用，不弹终端或打开浏览器。可在启动设置查看上次任务结果 |
+
+代理和组网可以同时开启。原有 `gui`、`install`、`autostart` 命令仍然可用，旧命令的自启项单独管理，请避免为同一节点重复开启。
+
+**Linux**　下面一行下载并校验安装器，将三个程序安装到当前用户的 `~/.local/bin`，按需加入 PATH，首次安装不启用自启。也可下载上方的离线安装器，添加执行权限后交互安装。无需 `sudo`。
+
+```sh
+(set -eu; d=$(mktemp -d); f="$d/norain.run"; trap 'rm -f "$f"; rmdir "$d"' EXIT; curl -fsSL 'https://github.com/Umpluviel/norain/releases/download/1.0.0-rc1/norain-1.0.0-rc1-linux-amd64.run' -o "$f"; printf '%s  %s\n' '24dbbbf68fd5b0bf57a49af1aeaec4052f0b999c5b5f420dcae6dbe628aa4a19' "$f" | sha256sum -c -; chmod 700 "$f"; "$f" --yes)
+```
+
+两个安装器均封装了原版 `1.0.0-rc1` 归档。程序和安装器已编译，**尚未签名或运行测试**。请核对下载摘要，先在获授权的隔离环境中使用。详见[安装、卸载和离线复建说明](cmd/setup/README.md)。
+
 ## 候选版概览
 
 仓库包含 Go 客户端 `norain`、服务端 `norain-server` 和双角色入口 `norains`。三个入口共用[版本定义](internal/version/version.go)。
 
-**当前为候选版源码，最新修改仅做过静态审查，尚未构建或运行测试。** 仓库保留示例配置、离线依赖和测试源码，省略设备身份、本机运行记录和发行包。历史验证范围和仍需补齐的证据见[验收报告](docs/验收报告.md)。使用前请先阅读[本次改动与限制](docs/整改复核与修复清单.md)。
+仓库保留示例配置、离线依赖和测试源码，省略设备身份、本机运行记录和发行包。历史验证范围和仍需补齐的证据见[验收报告](docs/验收报告.md)。使用前请先阅读[本次改动与限制](docs/整改复核与修复清单.md)。
 
 |范围|已有实现或验证入口|仍需验证|
 |---|---|---|

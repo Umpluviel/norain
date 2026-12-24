@@ -1,0 +1,313 @@
+//go:build norain_setup && (windows || linux)
+
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+
+	"norain.local/norain/internal/platform"
+	"norain.local/norain/internal/version"
+)
+
+const title = version.Product + " 安装助手"
+const manifestName = "install-manifest.json"
+
+var components = consolePrograms
+
+func main() {
+	dir, err := platform.DefaultInstallDir()
+	if err == nil && !filepath.IsAbs(dir) {
+		err = errors.New("安装目录必须是绝对路径")
+	}
+	if err == nil {
+		err = runSetup(filepath.Clean(dir), os.Args[1:])
+	}
+	if err != nil {
+		notify(err.Error(), true)
+		os.Exit(1)
+	}
+}
+
+type record struct {
+	platform.Manifest
+	SetupVersion string `json:"setup_version,omitempty"`
+}
+type state struct {
+	record
+	original    []byte
+	pathPresent bool
+	startup     string
+	startupErr  error
+}
+
+func readRegular(path string, limit int64) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > limit {
+		return nil, fmt.Errorf("保留非标准文件 %s", path)
+	}
+	return os.ReadFile(path)
+}
+
+func inspect(dir string) (state, error) {
+	var s state
+	raw, err := readRegular(filepath.Join(dir, manifestName), 64<<10)
+	if err == nil {
+		s.original = raw
+		if json.Unmarshal(raw, &s.record) != nil || s.Dir != dir || len(s.Binaries) == 0 || (s.SetupVersion != "" && s.SetupVersion != version.Current) || (s.PathAdded && s.PathBackend != pathBackend) {
+			return s, errors.New("安装记录无效或来自其他版本，请先检查清单")
+		}
+		for i, b := range s.Binaries {
+			if !slices.Contains(components, b) || slices.Contains(s.Binaries[:i], b) {
+				return s, errors.New("清单中有未知或重复的组件")
+			}
+		}
+	} else if !os.IsNotExist(err) {
+		return s, err
+	} else {
+		s.Dir = dir
+	}
+	s.startup, s.startupErr = readStartup(dir)
+	s.pathPresent, err = pathAvailable(dir)
+	return s, err
+}
+
+type options struct {
+	selected      []string
+	path, startup bool
+}
+type progress func(int, string)
+
+func checkDirectory(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("请使用非链接目录 %s", path)
+	}
+	return nil
+}
+
+// Publish only to vacant paths. Backups are kept until the manifest commits.
+// If rollback fails, leave the backup directory for manual recovery.
+type transaction struct {
+	stage string
+	undo  []func() error
+}
+
+func (t *transaction) finish(result *error) {
+	if *result != nil {
+		var restore error
+		for i := len(t.undo) - 1; i >= 0; i-- {
+			restore = errors.Join(restore, t.undo[i]())
+		}
+		if restore != nil {
+			*result = errors.Join(*result, fmt.Errorf("回退未完成，备份位于 %s：%w", t.stage, restore))
+			return
+		}
+	}
+	if err := os.RemoveAll(t.stage); err != nil {
+		*result = errors.Join(*result, fmt.Errorf("请检查临时目录：%w", err))
+	}
+}
+
+func (t *transaction) swap(path string, old, next []byte, mode os.FileMode) error {
+	if old != nil {
+		backup := filepath.Join(t.stage, "old-"+filepath.Base(path))
+		if err := os.Rename(path, backup); err != nil {
+			return fmt.Errorf("请先退出正在运行的程序：%w", err)
+		}
+		t.undo = append(t.undo, func() error { return os.Link(backup, path) })
+		found, err := readRegular(backup, int64(len(old)))
+		if err != nil || !bytes.Equal(found, old) {
+			return fmt.Errorf("文件已变更，请检查 %s", path)
+		}
+	}
+	if next == nil {
+		return nil
+	}
+	temp := filepath.Join(t.stage, "new-"+filepath.Base(path))
+	if err := os.WriteFile(temp, next, mode); err != nil {
+		return err
+	}
+	if err := os.Link(temp, path); err != nil {
+		return fmt.Errorf("无法创建 %s，需空闲路径和支持硬链接的文件系统：%w", path, err)
+	}
+	t.undo = append(t.undo, func() error {
+		a, e := os.Lstat(temp)
+		if e != nil {
+			return e
+		}
+		b, e := os.Lstat(path)
+		if os.IsNotExist(e) {
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		if !os.SameFile(a, b) {
+			return fmt.Errorf("保留外部变动 %s", path)
+		}
+		return os.Remove(path)
+	})
+	return nil
+}
+
+func apply(before state, want options, report progress) (err error) {
+	dir := before.Dir
+	removing := len(want.selected) == 0
+	if removing && len(before.Binaries) == 0 {
+		return errors.New("没有可卸载的组件")
+	}
+	for i, b := range want.selected {
+		if !slices.Contains(components, b) || slices.Contains(want.selected[:i], b) {
+			return errors.New("无效的组件选择")
+		}
+	}
+	report(5, "正在校验内嵌发行包")
+	files, err := readPayload()
+	if err != nil {
+		return err
+	}
+	addSettings(files)
+	report(26, "正在核对安装清单和文件归属")
+	if err = os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	if err = checkDirectory(dir); err != nil {
+		return err
+	}
+	lock := filepath.Join(dir, ".norain-setup.lock")
+	if err = os.Mkdir(lock, 0700); err != nil {
+		return fmt.Errorf("无法独占安装目录，请关闭其他安装或设置窗口：%w", err)
+	}
+	defer os.Remove(lock)
+	current, err := inspect(dir)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(current.original, before.original) || current.pathPresent != before.pathPresent || current.startup != before.startup || (current.startupErr == nil) != (before.startupErr == nil) {
+		return errors.New("安装状态已改变，请刷新后重试")
+	}
+	auto, err := desiredStartup(before, want)
+	if err != nil {
+		return err
+	}
+	stage, err := os.MkdirTemp(dir, ".norain-stage-")
+	if err != nil {
+		return err
+	}
+	tx := transaction{stage: stage}
+	defer tx.finish(&err)
+	licenseDir := filepath.Join(dir, "norain-licenses")
+	if !removing {
+		if err = os.Mkdir(licenseDir, 0755); err != nil && !os.IsExist(err) {
+			return err
+		}
+		if err == nil {
+			tx.undo = append(tx.undo, func() error { return os.Remove(licenseDir) })
+		}
+	}
+	if err = checkDirectory(licenseDir); err != nil && (!removing || !os.IsNotExist(err)) {
+		return err
+	}
+	var keys []string
+	for k := range files {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for i, k := range keys {
+		report(30+40*i/len(keys), "正在处理 "+filepath.Base(k))
+		data := files[k]
+		path := filepath.Join(dir, k)
+		owned, needed := before.SetupVersion == version.Current, !removing
+		mode := os.FileMode(0755)
+		if strings.HasPrefix(k, "licenses/") {
+			path = filepath.Join(licenseDir, filepath.Base(k))
+			mode = 0644
+		} else if slices.Contains(components, k) {
+			owned, needed = slices.Contains(before.Binaries, k), slices.Contains(want.selected, k)
+		}
+		if !owned && !needed {
+			continue
+		}
+		found, e := readRegular(path, int64(len(data)))
+		if e == nil {
+			if !owned || !bytes.Equal(found, data) {
+				return fmt.Errorf("保留未登记或已修改的文件 %s", path)
+			}
+			if needed {
+				continue
+			}
+			if err = tx.swap(path, data, nil, mode); err != nil {
+				return err
+			}
+		} else if !os.IsNotExist(e) {
+			return e
+		} else if needed {
+			if err = tx.swap(path, nil, data, mode); err != nil {
+				return err
+			}
+		}
+	}
+	report(74, "正在核对当前用户登录项")
+	if auto != before.startup {
+		check, e := readStartup(dir)
+		if e != nil || check != before.startup {
+			return errors.New("登录项已更改，请重新打开安装器")
+		}
+		if err = updateStartup(dir, auto); err != nil {
+			return err
+		}
+		tx.undo = append(tx.undo, func() error {
+			now, e := readStartup(dir)
+			if e != nil {
+				return e
+			}
+			if now != auto {
+				return errors.New("登录项已被其他程序更改")
+			}
+			return updateStartup(dir, before.startup)
+		})
+	}
+	report(84, "正在核对用户 PATH")
+	keepPath := !removing && want.path
+	owned := before.PathAdded
+	if (keepPath && !before.pathPresent) || (!keepPath && owned) {
+		changed, undo, e := changePath(dir, keepPath)
+		if e != nil {
+			return e
+		}
+		owned = keepPath && changed
+		if changed {
+			tx.undo = append(tx.undo, undo)
+		}
+	}
+	report(95, "正在更新安装清单")
+	var next []byte
+	if !removing {
+		r := record{Manifest: platform.Manifest{Dir: dir, Binaries: want.selected, PathAdded: owned, PathBackend: pathBackend, UpdatedAt: time.Now().UTC()}, SetupVersion: version.Current}
+		if next, err = json.MarshalIndent(r, "", "  "); err != nil {
+			return err
+		}
+	}
+	if err = tx.swap(filepath.Join(dir, manifestName), before.original, next, 0644); err != nil {
+		return err
+	}
+	if removing && before.SetupVersion != "" {
+		_ = os.Remove(licenseDir)
+	}
+	return nil
+}

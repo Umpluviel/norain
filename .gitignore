@@ -8,6 +8,9 @@
 
 # Local build output, diagnostics, exports and captures
 /dist/
+/cmd/setup/payload.bin
+/cmd/setup/settings.bin
+*.run
 /evidence/
 /mode-d-bundle/
 *.exe
