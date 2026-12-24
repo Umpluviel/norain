@@ -1,0 +1,875 @@
+{
+  "HTTP CONNECT": {
+    "version": "HTTP/1.1 RFC9110",
+    "roles": [
+      "client",
+      "server"
+    ],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": "TCP",
+    "capabilities": [
+      "connect",
+      "basic-auth",
+      "allowlist",
+      "import-export"
+    ],
+    "interop_plan": "curl + Go net/http + Squid",
+    "components": "Go net/http + curl",
+    "formats_planned": "URL,mihomo,TOML,standalone",
+    "limits": "明文，仅 CONNECT，回环白名单；Squid 实机待后续",
+    "status": "native-lab",
+    "evidence": [
+      "internal/proto/proto_test.go",
+      "evidence/phase2/tests.txt"
+    ],
+    "phase": 2
+  },
+  "HTTPS proxy": {
+    "version": "HTTP/1.1 TLS1.3",
+    "roles": [
+      "client",
+      "server"
+    ],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": "TCP",
+    "capabilities": [
+      "connect",
+      "tls1.3",
+      "basic-auth",
+      "allowlist",
+      "import-export"
+    ],
+    "interop_plan": "curl + Go crypto/tls + Squid TLS",
+    "components": "Go crypto/tls + curl + Go net/http",
+    "formats_planned": "URL,mihomo,TOML,standalone",
+    "limits": "强制 TLS 1.3 与 CA 校验，拒绝跳过证书校验",
+    "status": "native-lab",
+    "evidence": [
+      "internal/proto/proto_test.go",
+      "evidence/phase2/tests.txt"
+    ],
+    "phase": 2
+  },
+  "SOCKS5": {
+    "version": "RFC1928/1929",
+    "roles": [
+      "client",
+      "server"
+    ],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": "TCP,UDP",
+    "capabilities": [
+      "connect",
+      "udp-associate",
+      "userpass-auth",
+      "allowlist",
+      "import-export"
+    ],
+    "interop_plan": "curl + Go net/http + Dante",
+    "components": "Go net + curl",
+    "formats_planned": "URL,mihomo,TOML,standalone",
+    "limits": "UDP ASSOCIATE 与 TCP 均已测，口令不提供传输加密",
+    "status": "native-lab",
+    "evidence": [
+      "internal/proto/proto_test.go",
+      "evidence/phase2/tests.txt"
+    ],
+    "phase": 2
+  },
+  "Hysteria2": {
+    "version": "2",
+    "roles": [
+      "client",
+      "server"
+    ],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": "QUIC",
+    "capabilities": [],
+    "interop_plan": "hysteria",
+    "components": "hysteria",
+    "formats_planned": "hy2 URI,mihomo",
+    "limits": "TLS1.3，UDP 转发独立测",
+    "status": "pending",
+    "evidence": [],
+    "phase": 3
+  },
+  "Trojan": {
+    "version": "待锁定实现版本",
+    "roles": [
+      "client",
+      "server"
+    ],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": "TLS/TCP",
+    "capabilities": [],
+    "interop_plan": "sing-box",
+    "components": "sing-box",
+    "formats_planned": "URI,mihomo",
+    "limits": "禁用跳过证书校验，UDP 待验",
+    "status": "pending",
+    "evidence": [],
+    "phase": 3
+  },
+  "Shadowsocks": {
+    "version": "AEAD 2022",
+    "roles": [
+      "client",
+      "server"
+    ],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": "TCP,UDP",
+    "capabilities": [],
+    "interop_plan": "shadowsocks-rust",
+    "components": "shadowsocks-rust",
+    "formats_planned": "SIP002,mihomo",
+    "limits": "只计划 AEAD，拒绝旧式流密码",
+    "status": "pending",
+    "evidence": [],
+    "phase": 3
+  },
+  "VLESS": {
+    "version": "待锁定实现版本",
+    "roles": [
+      "client",
+      "server"
+    ],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": "TLS/TCP",
+    "capabilities": [],
+    "interop_plan": "Xray",
+    "components": "Xray",
+    "formats_planned": "URI,mihomo",
+    "limits": "不允许无保护传输，UDP 待验",
+    "status": "pending",
+    "evidence": [],
+    "phase": 3
+  },
+  "TCP": {
+    "version": "RFC9293",
+    "roles": [
+      "client",
+      "server"
+    ],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": "TCP",
+    "capabilities": [
+      "forward",
+      "allowlist",
+      "import-export"
+    ],
+    "interop_plan": "Go net",
+    "components": "Go net",
+    "formats_planned": "URL,TOML,standalone",
+    "limits": "无内建身份，单目标端口转发",
+    "status": "native-lab",
+    "evidence": [
+      "internal/proto/proto_test.go",
+      "evidence/phase2/tests.txt"
+    ],
+    "phase": 2
+  },
+  "UDP": {
+    "version": "RFC768",
+    "roles": [
+      "client",
+      "server"
+    ],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": "UDP",
+    "capabilities": [],
+    "interop_plan": "Go net",
+    "components": "Go net",
+    "formats_planned": "TOML",
+    "limits": "无交付保证",
+    "status": "pending",
+    "evidence": [],
+    "phase": 3
+  },
+  "QUIC": {
+    "version": "RFC9000/9001",
+    "roles": [
+      "client",
+      "server"
+    ],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": "UDP",
+    "capabilities": [],
+    "interop_plan": "quic-go + aioquic",
+    "components": "quic-go + aioquic",
+    "formats_planned": "TOML",
+    "limits": "TLS1.3，数据报另验",
+    "status": "pending",
+    "evidence": [],
+    "phase": 3
+  },
+  "WireGuard": {
+    "version": "v1",
+    "roles": [
+      "client",
+      "server"
+    ],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": "UDP",
+    "capabilities": [],
+    "interop_plan": "WireGuard / wireguard-tools",
+    "components": "WireGuard / wireguard-tools",
+    "formats_planned": "wg配置",
+    "limits": "需系统隧道权限",
+    "status": "pending",
+    "evidence": [],
+    "phase": 3
+  },
+  "OpenVPN": {
+    "version": "2.6 系列",
+    "roles": [
+      "client",
+      "server"
+    ],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": "UDP,TCP",
+    "capabilities": [],
+    "interop_plan": "OpenVPN",
+    "components": "OpenVPN",
+    "formats_planned": "ovpn",
+    "limits": "驱动与凭据需单列",
+    "status": "pending",
+    "evidence": [],
+    "phase": 3
+  },
+  "IKEv2/IPsec": {
+    "version": "RFC7296",
+    "roles": [
+      "client",
+      "server"
+    ],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": "UDP,ESP",
+    "capabilities": [],
+    "interop_plan": "strongSwan + Windows VPN",
+    "components": "strongSwan + Windows VPN",
+    "formats_planned": "平台配置",
+    "limits": "需要系统权限",
+    "status": "pending",
+    "evidence": [],
+    "phase": 3
+  },
+  "Mesh": {
+    "version": "NRP实验1",
+    "roles": [
+      "client",
+      "server"
+    ],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": "TLS/TCP",
+    "capabilities": [],
+    "interop_plan": "独立参考端",
+    "components": "独立参考端",
+    "formats_planned": "TOML",
+    "limits": "NAT 和地址冲突待验",
+    "status": "pending",
+    "evidence": [],
+    "phase": 3
+  },
+  "DNS split": {
+    "version": "策略1",
+    "roles": [
+      "client",
+      "server"
+    ],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": "DNS",
+    "capabilities": [],
+    "interop_plan": "CoreDNS",
+    "components": "CoreDNS",
+    "formats_planned": "TOML",
+    "limits": "禁止跨域泄漏",
+    "status": "pending",
+    "evidence": [],
+    "phase": 3
+  },
+  "DNS": {
+    "version": "RFC1035",
+    "roles": [
+      "client",
+      "server"
+    ],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": "UDP,TCP",
+    "capabilities": [],
+    "interop_plan": "CoreDNS + dig",
+    "components": "CoreDNS + dig",
+    "formats_planned": "TOML",
+    "limits": "无内建加密",
+    "status": "pending",
+    "evidence": [],
+    "phase": 3
+  },
+  "DoH": {
+    "version": "RFC8484",
+    "roles": [
+      "client",
+      "server"
+    ],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": "HTTPS",
+    "capabilities": [],
+    "interop_plan": "CoreDNS + curl",
+    "components": "CoreDNS + curl",
+    "formats_planned": "HTTPS URL",
+    "limits": "证书与引导解析",
+    "status": "pending",
+    "evidence": [],
+    "phase": 3
+  },
+  "DoT": {
+    "version": "RFC7858",
+    "roles": [
+      "client",
+      "server"
+    ],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": "TLS/TCP",
+    "capabilities": [],
+    "interop_plan": "CoreDNS + kdig",
+    "components": "CoreDNS + kdig",
+    "formats_planned": "TOML",
+    "limits": "证书与引导解析",
+    "status": "pending",
+    "evidence": [],
+    "phase": 3
+  },
+  "SSH": {
+    "version": "2.0",
+    "roles": [
+      "client",
+      "server"
+    ],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": "TCP",
+    "capabilities": [],
+    "interop_plan": "OpenSSH",
+    "components": "OpenSSH",
+    "formats_planned": "ssh_config",
+    "limits": "须固定主机身份",
+    "status": "pending",
+    "evidence": [],
+    "phase": 4
+  },
+  "SFTP": {
+    "version": "v3",
+    "roles": [
+      "client",
+      "server"
+    ],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": "SSH",
+    "capabilities": [],
+    "interop_plan": "OpenSSH",
+    "components": "OpenSSH",
+    "formats_planned": "ssh_config",
+    "limits": "受限目录",
+    "status": "pending",
+    "evidence": [],
+    "phase": 4
+  },
+  "RDP": {
+    "version": "待锁定系统版本",
+    "roles": [
+      "client",
+      "server"
+    ],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": "TLS/TCP",
+    "capabilities": [],
+    "interop_plan": "mstsc + FreeRDP",
+    "components": "mstsc + FreeRDP",
+    "formats_planned": "rdp",
+    "limits": "目标系统已启用且获授权",
+    "status": "pending",
+    "evidence": [],
+    "phase": 4
+  },
+  "HTTPS API": {
+    "version": "HTTP/1.1 TLS1.3",
+    "roles": [
+      "client",
+      "server"
+    ],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": "TCP",
+    "capabilities": [],
+    "interop_plan": "curl",
+    "components": "curl",
+    "formats_planned": "OpenAPI",
+    "limits": "独立作用域和配额",
+    "status": "pending",
+    "evidence": [],
+    "phase": 4
+  },
+  "NRP": {
+    "version": "1-lab",
+    "roles": [
+      "client",
+      "server"
+    ],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": "TLS1.3/TCP",
+    "capabilities": [
+      "register",
+      "lookup",
+      "status"
+    ],
+    "interop_plan": "examples/reference/main.go",
+    "components": "examples/reference/main.go",
+    "formats_planned": "JSON",
+    "limits": "TLS 1.3 mTLS, directory TTL defaults to 60s. Direct and relay paths tested on loopback.",
+    "status": "native-lab",
+    "evidence": [
+      "internal/nrp/service_test.go"
+    ],
+    "phase": 2
+  },
+  "VMess": {
+    "version": null,
+    "roles": [],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": null,
+    "capabilities": [],
+    "interop_plan": null,
+    "components": null,
+    "formats_planned": null,
+    "limits": "调查项，默认禁用",
+    "status": "research",
+    "evidence": [],
+    "phase": null
+  },
+  "TUIC": {
+    "version": null,
+    "roles": [],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": null,
+    "capabilities": [],
+    "interop_plan": null,
+    "components": null,
+    "formats_planned": null,
+    "limits": "调查项，默认禁用",
+    "status": "research",
+    "evidence": [],
+    "phase": null
+  },
+  "SOCKS4": {
+    "version": null,
+    "roles": [],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": null,
+    "capabilities": [],
+    "interop_plan": null,
+    "components": null,
+    "formats_planned": null,
+    "limits": "调查项，默认禁用",
+    "status": "research",
+    "evidence": [],
+    "phase": null
+  },
+  "SSH-forward": {
+    "version": null,
+    "roles": [],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": null,
+    "capabilities": [],
+    "interop_plan": null,
+    "components": null,
+    "formats_planned": null,
+    "limits": "调查项，默认禁用",
+    "status": "research",
+    "evidence": [],
+    "phase": null
+  },
+  "SSTP": {
+    "version": null,
+    "roles": [],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": null,
+    "capabilities": [],
+    "interop_plan": null,
+    "components": null,
+    "formats_planned": null,
+    "limits": "调查项，默认禁用",
+    "status": "research",
+    "evidence": [],
+    "phase": null
+  },
+  "L2TP/IPsec": {
+    "version": null,
+    "roles": [],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": null,
+    "capabilities": [],
+    "interop_plan": null,
+    "components": null,
+    "formats_planned": null,
+    "limits": "调查项，默认禁用",
+    "status": "research",
+    "evidence": [],
+    "phase": null
+  },
+  "GRE": {
+    "version": null,
+    "roles": [],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": null,
+    "capabilities": [],
+    "interop_plan": null,
+    "components": null,
+    "formats_planned": null,
+    "limits": "调查项，默认禁用",
+    "status": "research",
+    "evidence": [],
+    "phase": null
+  },
+  "VXLAN": {
+    "version": null,
+    "roles": [],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": null,
+    "capabilities": [],
+    "interop_plan": null,
+    "components": null,
+    "formats_planned": null,
+    "limits": "调查项，默认禁用",
+    "status": "research",
+    "evidence": [],
+    "phase": null
+  },
+  "IPIP": {
+    "version": null,
+    "roles": [],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": null,
+    "capabilities": [],
+    "interop_plan": null,
+    "components": null,
+    "formats_planned": null,
+    "limits": "调查项，默认禁用",
+    "status": "research",
+    "evidence": [],
+    "phase": null
+  },
+  "DoQ": {
+    "version": null,
+    "roles": [],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": null,
+    "capabilities": [],
+    "interop_plan": null,
+    "components": null,
+    "formats_planned": null,
+    "limits": "调查项，默认禁用",
+    "status": "research",
+    "evidence": [],
+    "phase": null
+  },
+  "WebSocket": {
+    "version": null,
+    "roles": [],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": null,
+    "capabilities": [],
+    "interop_plan": null,
+    "components": null,
+    "formats_planned": null,
+    "limits": "调查项，默认禁用",
+    "status": "research",
+    "evidence": [],
+    "phase": null
+  },
+  "WebTransport": {
+    "version": null,
+    "roles": [],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": null,
+    "capabilities": [],
+    "interop_plan": null,
+    "components": null,
+    "formats_planned": null,
+    "limits": "调查项，默认禁用",
+    "status": "research",
+    "evidence": [],
+    "phase": null
+  },
+  "gRPC": {
+    "version": null,
+    "roles": [],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": null,
+    "capabilities": [],
+    "interop_plan": null,
+    "components": null,
+    "formats_planned": null,
+    "limits": "调查项，默认禁用",
+    "status": "research",
+    "evidence": [],
+    "phase": null
+  },
+  "VNC": {
+    "version": null,
+    "roles": [],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": null,
+    "capabilities": [],
+    "interop_plan": null,
+    "components": null,
+    "formats_planned": null,
+    "limits": "调查项，默认禁用",
+    "status": "research",
+    "evidence": [],
+    "phase": null
+  },
+  "WinRM": {
+    "version": null,
+    "roles": [],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": null,
+    "capabilities": [],
+    "interop_plan": null,
+    "components": null,
+    "formats_planned": null,
+    "limits": "调查项，默认禁用",
+    "status": "research",
+    "evidence": [],
+    "phase": null
+  },
+  "SNMP": {
+    "version": null,
+    "roles": [],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": null,
+    "capabilities": [],
+    "interop_plan": null,
+    "components": null,
+    "formats_planned": null,
+    "limits": "调查项，默认禁用",
+    "status": "research",
+    "evidence": [],
+    "phase": null
+  },
+  "MQTT": {
+    "version": null,
+    "roles": [],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": null,
+    "capabilities": [],
+    "interop_plan": null,
+    "components": null,
+    "formats_planned": null,
+    "limits": "调查项，默认禁用",
+    "status": "research",
+    "evidence": [],
+    "phase": null
+  },
+  "SMB": {
+    "version": null,
+    "roles": [],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": null,
+    "capabilities": [],
+    "interop_plan": null,
+    "components": null,
+    "formats_planned": null,
+    "limits": "调查项，默认禁用",
+    "status": "research",
+    "evidence": [],
+    "phase": null
+  },
+  "WebDAV": {
+    "version": null,
+    "roles": [],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": null,
+    "capabilities": [],
+    "interop_plan": null,
+    "components": null,
+    "formats_planned": null,
+    "limits": "调查项，默认禁用",
+    "status": "research",
+    "evidence": [],
+    "phase": null
+  },
+  "rsync": {
+    "version": null,
+    "roles": [],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": null,
+    "capabilities": [],
+    "interop_plan": null,
+    "components": null,
+    "formats_planned": null,
+    "limits": "调查项，默认禁用",
+    "status": "research",
+    "evidence": [],
+    "phase": null
+  },
+  "NFS": {
+    "version": null,
+    "roles": [],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": null,
+    "capabilities": [],
+    "interop_plan": null,
+    "components": null,
+    "formats_planned": null,
+    "limits": "调查项，默认禁用",
+    "status": "research",
+    "evidence": [],
+    "phase": null
+  },
+  "PPTP": {
+    "version": null,
+    "roles": [],
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "transport": null,
+    "capabilities": [],
+    "interop_plan": null,
+    "components": null,
+    "formats_planned": null,
+    "limits": "调查项，默认禁用",
+    "status": "research",
+    "evidence": [],
+    "phase": null
+  }
+}

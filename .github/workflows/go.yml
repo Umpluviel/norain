@@ -1,0 +1,21 @@
+name: Go offline verification
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: go vet -mod=vendor ./...
+      - run: go test -mod=vendor -race -count=1 ./...
+      - name: Rebuild binaries and packages offline from source archive
+        run: go run -mod=vendor -trimpath ./cmd/verify

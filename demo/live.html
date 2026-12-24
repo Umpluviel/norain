@@ -1,0 +1,504 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Norain 1.0.0-rc1 · 实时操作台</title>
+<style>
+:root{
+  --bg:#f3f6fb;--card:#fff;--line:#e3e9f2;--ink:#0f1b2d;--sub:#5b6b82;--mute:#8a99ae;
+  --blue:#1f6feb;--blue2:#4c9aff;--blue-soft:#e8f1ff;--ok:#12a36b;--ok-soft:#e5f7ef;
+  --bad:#e5484d;--bad-soft:#fdecec;--warn:#d98a00;--r:14px;
+  --mono:ui-monospace,"Cascadia Mono",Consolas,"SFMono-Regular",monospace;
+}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{font:14px/1.5 "Segoe UI","Microsoft YaHei UI","PingFang SC",system-ui,sans-serif;color:var(--ink);
+  background:radial-gradient(1200px 500px at 85% -10%,#dfeaff 0,transparent 60%),var(--bg);min-height:100vh}
+button,select{font:inherit}
+.wrap{max-width:1280px;margin:0 auto;padding:14px 18px 22px}
+header{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:14px}
+.brand{display:flex;align-items:center;gap:10px}
+.brand h1{font-size:18px;margin:0;letter-spacing:.3px}
+.brand h1 span{color:var(--blue)}
+.brand small{display:block;color:var(--mute);font-size:12px;margin-top:-2px}
+.chips{display:flex;gap:8px;flex-wrap:wrap;margin-left:auto;align-items:center}
+.chip{display:inline-flex;align-items:center;gap:6px;padding:5px 11px;border-radius:999px;background:var(--card);
+  border:1px solid var(--line);font-size:12.5px;color:var(--sub);white-space:nowrap}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--mute)}
+.chip.on .dot{background:var(--ok);box-shadow:0 0 0 3px var(--ok-soft)}
+.chip.off .dot{background:var(--bad);box-shadow:0 0 0 3px var(--bad-soft)}
+.chip.on{color:var(--ok)}.chip.off{color:var(--bad)}
+a.report{display:inline-flex;align-items:center;gap:6px;padding:6px 13px;border-radius:999px;background:var(--blue);
+  color:#fff;text-decoration:none;font-weight:600;font-size:13px;box-shadow:0 4px 12px rgba(31,111,235,.25)}
+a.report:hover{background:#1a5fd0}
+.grid{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(300px,1fr);gap:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);box-shadow:0 1px 2px rgba(15,27,45,.04),0 8px 24px rgba(15,27,45,.04)}
+.card h2{font-size:13px;font-weight:600;color:var(--sub);margin:0;padding:12px 16px;border-bottom:1px solid var(--line);
+  display:flex;align-items:center;gap:8px;letter-spacing:.4px}
+.card h2 .r{margin-left:auto;font-weight:400;color:var(--mute);font-size:12px}
+.topo{position:relative;padding:6px 8px 4px}
+.topo svg{display:block;width:100%;height:auto;max-height:46vh}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);border-top:1px solid var(--line)}
+.stat{padding:11px 16px;border-right:1px solid var(--line);min-width:0}
+.stat:last-child{border-right:0}
+.stat b{display:block;font-size:20px;font-weight:650;font-variant-numeric:tabular-nums;letter-spacing:.2px}
+.stat span{font-size:12px;color:var(--mute)}
+.stat .hash{font-family:var(--mono);font-size:11.5px;word-break:break-all;color:var(--ink);line-height:1.35;display:block;margin-top:2px}
+.stat .hash.empty{color:var(--mute)}
+.side{display:flex;flex-direction:column;gap:14px;min-width:0}
+.ctl{padding:14px 16px;display:grid;gap:12px}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.lbl{font-size:12px;color:var(--mute);margin-bottom:-4px}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;padding:9px 12px;border-radius:10px;
+  border:1px solid var(--line);background:#fff;color:var(--ink);cursor:pointer;font-weight:600;transition:.15s}
+.btn svg{width:16px;height:16px;flex:none}
+.btn:hover:not(:disabled){border-color:#c6d5ea;background:#f7faff}
+.btn:active:not(:disabled){transform:translateY(1px)}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+.btn.primary{background:linear-gradient(180deg,#2b7bf3,#1f6feb);border-color:#1b63d6;color:#fff;box-shadow:0 4px 12px rgba(31,111,235,.25)}
+.btn.primary:hover:not(:disabled){background:linear-gradient(180deg,#2470e6,#1a5fd0)}
+.btn.good{color:var(--ok)}.btn.bad{color:var(--bad)}
+.btn.active{outline:2px solid var(--blue-soft);border-color:var(--blue2)}
+.send{display:grid;grid-template-columns:1fr auto;gap:8px}
+.seg{display:grid;grid-template-columns:repeat(3,1fr);background:#f1f5fb;border:1px solid var(--line);border-radius:10px;padding:3px;gap:3px}
+.seg button{border:0;background:transparent;border-radius:7px;padding:6px 4px;cursor:pointer;color:var(--sub);font-weight:600;font-size:13px}
+.seg button.sel{background:#fff;color:var(--blue);box-shadow:0 1px 3px rgba(15,27,45,.12)}
+.foot{display:flex;gap:8px}
+.foot .btn{flex:1}
+.log{max-height:340px;overflow:auto;padding:4px 0}
+.ev{display:grid;grid-template-columns:auto auto 1fr;gap:10px;align-items:start;padding:8px 16px;border-bottom:1px dashed #edf1f7}
+.ev:last-child{border-bottom:0}
+.ev time{font-family:var(--mono);font-size:12px;color:var(--mute);padding-top:1px}
+.ev i{width:18px;height:18px;border-radius:50%;display:grid;place-items:center;font-style:normal;font-size:11px;font-weight:700;margin-top:1px}
+.ev.ok i{background:var(--ok-soft);color:var(--ok)}
+.ev.no i{background:var(--bad-soft);color:var(--bad)}
+.ev p{margin:0;word-break:break-word}
+.ev.new{animation:flash 1.2s ease}
+@keyframes flash{from{background:var(--blue-soft)}to{background:transparent}}
+.empty-log{padding:22px 16px;color:var(--mute);text-align:center}
+.err{display:none;margin-bottom:12px;padding:10px 14px;border-radius:10px;background:var(--bad-soft);color:#b4232a;border:1px solid #f6c9cb;font-weight:500}
+.err.show{display:flex;gap:10px;align-items:center}
+.err button{margin-left:auto;border:0;background:transparent;color:inherit;cursor:pointer;font-size:16px}
+.busy{position:fixed;top:0;left:0;height:2px;width:0;background:linear-gradient(90deg,var(--blue2),var(--blue));transition:width .3s;z-index:9}
+.busy.run{width:70%;transition:width 4s cubic-bezier(.1,.7,.2,1)}
+.toast{position:fixed;left:50%;bottom:22px;transform:translate(-50%,20px);opacity:0;background:var(--ink);color:#fff;padding:9px 16px;
+  border-radius:10px;font-size:13px;transition:.25s;pointer-events:none;z-index:9;max-width:90vw}
+.toast.show{opacity:1;transform:translate(-50%,0)}
+.quitmask{position:fixed;inset:0;background:rgba(243,246,251,.86);backdrop-filter:blur(4px);display:none;place-items:center;z-index:20}
+.quitmask.show{display:grid}
+.quitmask div{background:#fff;border:1px solid var(--line);border-radius:16px;padding:26px 34px;text-align:center;box-shadow:0 20px 50px rgba(15,27,45,.12)}
+.quitmask b{display:block;font-size:20px;margin:8px 0 4px}
+.quitmask span{color:var(--mute)}
+/* topology */
+.edge{fill:none;stroke-width:2.4;stroke-linecap:round}
+.edge.sig{stroke:#b9cbe6;stroke-dasharray:5 7;animation:dash 1.6s linear infinite}
+.edge.sig.dead{stroke:#e2c3c4;animation:none;opacity:.7}
+.edge.data{stroke:#c9d6e8;stroke-width:3.4}
+.edge.data.open{stroke:url(#gData);stroke-dasharray:10 8;animation:dash 1.1s linear infinite}
+@keyframes dash{to{stroke-dashoffset:-24}}
+.node .halo{transition:.3s}
+.nlabel{font-weight:700;font-size:15px;fill:var(--ink)}
+.nsub{font-size:11.5px;fill:var(--mute);font-family:var(--mono)}
+.ntag{font-size:11px;font-weight:600}
+@keyframes pulse{0%{r:34;opacity:.45}100%{r:52;opacity:0}}
+.pulse{animation:pulse 2.2s ease-out infinite}
+@media (max-width:900px){
+  .grid{grid-template-columns:1fr}
+  .chips{margin-left:0;width:100%}
+  .topo svg{max-height:none}
+  .log{max-height:300px}
+}
+@media (max-width:520px){
+  .wrap{padding:10px 10px 18px}
+  .stats{grid-template-columns:1fr 1fr}
+  .stat:nth-child(3){grid-column:1/-1;border-top:1px solid var(--line);border-right:0}
+  .stat:nth-child(2){border-right:0}
+  .stat b{font-size:17px}
+}
+</style>
+</head>
+<body>
+<div class="busy" id="busy"></div>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <svg width="40" height="40" viewBox="0 0 40 40" aria-hidden="true">
+        <defs>
+          <linearGradient id="gBrand" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#5aa8ff"/><stop offset="1" stop-color="#1f6feb"/>
+          </linearGradient>
+        </defs>
+        <rect width="40" height="40" rx="11" fill="#e8f1ff"/>
+        <path d="M20 6 C20 6 10 17.5 10 24 a10 10 0 0 0 20 0 C30 17.5 20 6 20 6Z" fill="url(#gBrand)"/>
+        <g stroke="#fff" stroke-width="1.6" stroke-linecap="round" fill="#fff">
+          <line x1="15.5" y1="26" x2="20" y2="19.5"/><line x1="20" y1="19.5" x2="24.5" y2="26"/><line x1="15.5" y1="26" x2="24.5" y2="26"/>
+          <circle cx="20" cy="19.5" r="2"/><circle cx="15.5" cy="26" r="2"/><circle cx="24.5" cy="26" r="2"/>
+        </g>
+      </svg>
+      <div><h1>Norain <span>1.0.0-rc1</span></h1><small>单 S 实时演示 · 本机</small></div>
+    </div>
+    <div class="chips">
+      <span class="chip" id="chipS1"><span class="dot"></span><span id="chipS1t">S1 —</span></span>
+      <span class="chip" id="chipG"><span class="dot"></span><span id="chipGt">授权 —</span></span>
+      <a class="report" href="/report" target="_blank" rel="noopener">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3 13V8M8 13V3M13 13V6"/></svg>
+        自动测试报告
+      </a>
+    </div>
+  </header>
+
+  <div class="err" id="err"><span>⚠</span><span id="errt"></span><button id="errx" aria-label="关闭">×</button></div>
+
+  <div class="grid">
+    <section class="card">
+      <h2>
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="8" cy="3" r="2"/><circle cx="3" cy="13" r="2"/><circle cx="13" cy="13" r="2"/><path d="M7 4.7 4 11.3M9 4.7l3 6.6M5 13h6"/></svg>
+        网络拓扑<span class="r" id="topoHint">加载中…</span>
+      </h2>
+      <div class="topo">
+        <svg id="topo" viewBox="0 0 640 330" role="img" aria-label="S1、C1、C2 拓扑">
+          <defs>
+            <linearGradient id="gData" x1="0" y1="0" x2="1" y2="0">
+              <stop offset="0" stop-color="#4c9aff"/><stop offset="1" stop-color="#1f6feb"/>
+            </linearGradient>
+            <radialGradient id="gNode" cx=".5" cy=".35" r=".7">
+              <stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#eef4ff"/>
+            </radialGradient>
+            <filter id="sh" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#1f3b66" flood-opacity=".14"/></filter>
+            <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse"><path d="M24 0H0V24" fill="none" stroke="#eef2f8" stroke-width="1"/></pattern>
+          </defs>
+          <rect width="640" height="330" fill="url(#grid)" rx="10"/>
+          <path id="eS1C1" class="edge sig" d="M296 92 L140 228"/>
+          <path id="eS1C2" class="edge sig" d="M344 92 L500 228"/>
+          <path id="eData" class="edge data" d="M168 258 L472 258"/>
+          <text x="210" y="150" class="ntag" fill="#8a99ae" text-anchor="middle" transform="rotate(-41 210 150)">信令 / 地址</text>
+          <text x="430" y="150" class="ntag" fill="#8a99ae" text-anchor="middle" transform="rotate(41 430 150)">信令 / 地址</text>
+          <g id="dataTag"><rect x="262" y="270" width="116" height="22" rx="11" fill="#f1f5fb" stroke="#e3e9f2"/>
+            <text id="dataTagT" x="320" y="285" class="ntag" text-anchor="middle" fill="#5b6b82">直连 · 未授权</text></g>
+          <g id="gate" transform="translate(452 230)">
+            <circle r="13" fill="#fff" stroke="#e3e9f2" filter="url(#sh)"/>
+            <path id="gateIcon" d="M-5 -1 v-3 a5 5 0 0 1 10 0 v3 M-6.5 -1 h13 v8 h-13z" fill="none" stroke="#e5484d" stroke-width="1.8" stroke-linejoin="round"/>
+          </g>
+          <g id="packets"></g>
+          <!-- S1 -->
+          <g class="node" id="nS1" transform="translate(320 66)">
+            <circle class="halo pulse" r="34" fill="#4c9aff" opacity=".3"/>
+            <circle r="34" fill="url(#gNode)" stroke="#bcd3f5" stroke-width="2" filter="url(#sh)"/>
+            <g id="s1Icon" fill="none" stroke="#1f6feb" stroke-width="2" stroke-linecap="round">
+              <rect x="-12" y="-13" width="24" height="9" rx="2.5"/><rect x="-12" y="-1" width="24" height="9" rx="2.5"/>
+              <circle cx="-6.5" cy="-8.5" r="1" fill="#1f6feb"/><circle cx="-6.5" cy="3.5" r="1" fill="#1f6feb"/>
+              <path d="M0 8 v5 M-7 13 h14"/>
+            </g>
+            <text x="52" y="-4" class="nlabel">S1</text>
+            <text x="52" y="13" class="nsub" id="pS1">端口 —</text>
+          </g>
+          <!-- C1 -->
+          <g class="node" id="nC1" transform="translate(132 258)">
+            <circle r="34" fill="url(#gNode)" stroke="#bcd3f5" stroke-width="2" filter="url(#sh)"/>
+            <g fill="none" stroke="#1f6feb" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="-13" y="-11" width="26" height="17" rx="2.5"/><path d="M-7 12 h14 M0 6 v6"/>
+            </g>
+            <text x="0" y="54" class="nlabel" text-anchor="middle">C1</text>
+            <text x="0" y="70" class="nsub" text-anchor="middle" id="pC1">端口 —</text>
+          </g>
+          <!-- C2 -->
+          <g class="node" id="nC2" transform="translate(508 258)">
+            <circle r="34" fill="url(#gNode)" stroke="#bcd3f5" stroke-width="2" filter="url(#sh)"/>
+            <g fill="none" stroke="#1f6feb" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="-13" y="-11" width="26" height="17" rx="2.5"/><path d="M-7 12 h14 M0 6 v6"/>
+            </g>
+            <text x="0" y="54" class="nlabel" text-anchor="middle">C2</text>
+            <text x="0" y="70" class="nsub" text-anchor="middle" id="pC2">端口 —</text>
+          </g>
+        </svg>
+      </div>
+      <div class="stats">
+        <div class="stat"><span>C2 累计接收</span><b id="sBytes">—</b></div>
+        <div class="stat"><span>成功次数</span><b id="sCount">—</b></div>
+        <div class="stat"><span>最近 SHA-256</span><code class="hash empty" id="sHash">—</code></div>
+      </div>
+    </section>
+
+    <div class="side">
+      <section class="card">
+        <h2>
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2 4h8M13 4h1M2 12h2M7 12h7"/><circle cx="11.5" cy="4" r="1.6"/><circle cx="5.5" cy="12" r="1.6"/></svg>
+          操作
+        </h2>
+        <div class="ctl">
+          <div class="lbl">C2 对 C1 的授权</div>
+          <div class="row">
+            <button class="btn good" data-act="grant"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 1.5 2.5 4v4c0 3.2 2.4 5.6 5.5 6.5 3.1-.9 5.5-3.3 5.5-6.5V4z"/><path d="m5.5 8 1.8 1.8L10.8 6.3"/></svg>授权</button>
+            <button class="btn bad" data-act="revoke"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 1.5 2.5 4v4c0 3.2 2.4 5.6 5.5 6.5 3.1-.9 5.5-3.3 5.5-6.5V4z"/><path d="m6 6 4 4M10 6l-4 4"/></svg>撤销</button>
+          </div>
+          <div class="lbl">C1 → C2 合成数据</div>
+          <div class="send">
+            <div class="seg" id="seg">
+              <button data-size="1024">1 KB</button>
+              <button data-size="65536" class="sel">64 KB</button>
+              <button data-size="1048576">1 MB</button>
+            </div>
+            <button class="btn primary" data-act="send"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 1.5 7 9M14.5 1.5 10 14.5 7 9 1.5 6z"/></svg>发送</button>
+          </div>
+          <div class="lbl">服务器 S1</div>
+          <div class="row">
+            <button class="btn bad" data-act="offline"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M8 1.5v6M4.3 3.8a5.5 5.5 0 1 0 7.4 0"/></svg>关闭 S1</button>
+            <button class="btn good" data-act="online"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8A5.5 5.5 0 1 1 11.8 4"/><path d="M13.5 2v3.5H10"/></svg>重启 S1</button>
+          </div>
+          <div class="foot">
+            <button class="btn" data-act="reset"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 8A5.5 5.5 0 1 0 4.2 4"/><path d="M2.5 2v3.5H6"/></svg>重置</button>
+            <button class="btn" id="refresh"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M8 2v3M8 11v3M2 8h3M11 8h3"/></svg>刷新</button>
+            <button class="btn bad" id="quit"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2.5H3.5v11H6M10 5l3 3-3 3M13 8H6"/></svg>退出</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3 4h10M3 8h10M3 12h6"/></svg>
+          事件<span class="r" id="evCount"></span>
+        </h2>
+        <div class="log" id="log"><div class="empty-log">暂无事件</div></div>
+      </section>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+<div class="quitmask" id="quitmask"><div>
+  <svg width="44" height="44" viewBox="0 0 40 40"><rect width="40" height="40" rx="11" fill="#e8f1ff"/><path d="M20 6 C20 6 10 17.5 10 24 a10 10 0 0 0 20 0 C30 17.5 20 6 20 6Z" fill="#1f6feb"/></svg>
+  <b>已退出</b><span>演示服务已停止，可关闭此页面</span>
+</div></div>
+
+<script>
+(function(){
+  "use strict";
+  var HDR = "demo";
+  var $ = function(id){ return document.getElementById(id); };
+  var size = 65536, busy = false, quitted = false, lastEvLen = 0, first = true, state = null;
+  var SVGNS = "http://www.w3.org/2000/svg";
+
+  function fmtBytes(n){
+    if (typeof n !== "number" || !isFinite(n)) return "—";
+    if (n < 1024) return n + " B";
+    var u = ["KB","MB","GB","TB"], i = -1;
+    do { n /= 1024; i++; } while (n >= 1024 && i < u.length - 1);
+    return (n >= 100 ? n.toFixed(0) : n >= 10 ? n.toFixed(1) : n.toFixed(2)) + " " + u[i];
+  }
+  function showErr(msg){ $("errt").textContent = msg; $("err").classList.add("show"); }
+  function hideErr(){ $("err").classList.remove("show"); }
+  var tt;
+  function toast(msg){ var t = $("toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(tt); tt = setTimeout(function(){ t.classList.remove("show"); }, 2200); }
+  function setBusy(b){
+    busy = b; var bar = $("busy");
+    if (b){ bar.style.transition = "none"; bar.style.width = "0"; void bar.offsetWidth; bar.style.transition = ""; bar.classList.add("run"); }
+    else { bar.classList.remove("run"); bar.style.width = "100%"; setTimeout(function(){ bar.style.transition = "none"; bar.style.width = "0"; setTimeout(function(){ bar.style.transition = ""; }, 30); }, 300); }
+    var bs = document.querySelectorAll("button.btn, .seg button");
+    for (var i = 0; i < bs.length; i++) bs[i].disabled = b || quitted;
+  }
+  function valid(s){
+    return s && typeof s === "object" && typeof s.online === "boolean" && typeof s.granted === "boolean" &&
+      s.ports && typeof s.ports === "object" && typeof s.bytes === "number" && typeof s.count === "number" &&
+      typeof s.sha256 === "string" && Array.isArray(s.events);
+  }
+  function readJson(res){
+    return res.text().then(function(txt){
+      var data = null;
+      try { data = txt ? JSON.parse(txt) : null; } catch(e){}
+      if (!res.ok){
+        var why = (data && (data.error || data.detail || data.message)) || txt.slice(0, 160) || res.statusText;
+        throw new Error("HTTP " + res.status + (why ? " · " + why : ""));
+      }
+      if (!valid(data)) throw new Error("响应格式无效");
+      return data;
+    });
+  }
+
+  function load(){
+    if (busy || quitted) return;
+    setBusy(true);
+    fetch("/state", { cache: "no-store" }).then(readJson).then(function(s){
+      hideErr(); render(s, null);
+    }).catch(function(e){ showErr("读取状态失败：" + e.message); $("topoHint").textContent = "未连接"; })
+      .then(function(){ setBusy(false); });
+  }
+
+  function act(action){
+    if (busy || quitted) return;
+    var body = { action: action };
+    if (action === "send") body.size = size;
+    var prev = state;
+    setBusy(true);
+    if (action === "send") launch(size);
+    fetch("/action", {
+      method: "POST",
+      headers: { "X-Norain": HDR, "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    }).then(readJson).then(function(s){
+      hideErr(); render(s, { action: action, prev: prev });
+    }).catch(function(e){
+      if (action === "send") resolvePackets(false);
+      showErr("操作失败（" + action + "）：" + e.message);
+    }).then(function(){ setBusy(false); });
+  }
+
+  function render(s, ctx){
+    state = s;
+    var on = s.online, g = s.granted, p = s.ports || {};
+    var c1 = $("chipS1"); c1.className = "chip " + (on ? "on" : "off");
+    $("chipS1t").textContent = on ? "S1 在线" : "S1 离线";
+    var c2 = $("chipG"); c2.className = "chip " + (g ? "on" : "off");
+    $("chipGt").textContent = g ? "C1 已授权" : "C1 未授权";
+    $("pS1").textContent = "端口 " + (p.S1 != null ? p.S1 : "—");
+    $("pC1").textContent = "端口 " + (p.C1 != null ? p.C1 : "—");
+    $("pC2").textContent = "端口 " + (p.C2 != null ? p.C2 : "—");
+    $("topoHint").textContent = (on ? "S1 在线" : "S1 离线 · 使用缓存地址") + " · " + (g ? "直连已放行" : "直连被拒");
+
+    ["eS1C1","eS1C2"].forEach(function(id){ $(id).classList.toggle("dead", !on); });
+    $("eData").classList.toggle("open", g);
+    $("dataTagT").textContent = g ? "直连 · 已授权" : "直连 · 未授权";
+    $("dataTagT").setAttribute("fill", g ? "#1f6feb" : "#5b6b82");
+    var gi = $("gateIcon");
+    gi.setAttribute("stroke", g ? "#12a36b" : "#e5484d");
+    gi.setAttribute("d", g ? "M-5 -1 v-3 a5 5 0 0 1 9.6 -1.8 M-6.5 -1 h13 v8 h-13z" : "M-5 -1 v-3 a5 5 0 0 1 10 0 v3 M-6.5 -1 h13 v8 h-13z");
+    var s1 = $("nS1"); s1.style.opacity = on ? "1" : ".45";
+    s1.querySelector(".halo").style.display = on ? "" : "none";
+
+    $("sBytes").textContent = fmtBytes(s.bytes);
+    $("sCount").textContent = String(s.count);
+    var h = $("sHash"); h.textContent = s.sha256 || "—"; h.classList.toggle("empty", !s.sha256);
+
+    var bs = document.querySelectorAll("[data-act]");
+    for (var i = 0; i < bs.length; i++){
+      var a = bs[i].getAttribute("data-act");
+      bs[i].classList.toggle("active", (a === "grant" && g) || (a === "revoke" && !g) || (a === "online" && on) || (a === "offline" && !on));
+    }
+    renderEvents(s.events);
+
+    if (ctx){
+      var last = s.events.length ? s.events[s.events.length - 1] : null;
+      if (ctx.action === "send"){
+        var grew = ctx.prev ? s.count > ctx.prev.count : (last && last.ok === true);
+        var ok = !!grew && !!(last && last.ok !== false);
+        resolvePackets(ok);
+        toast(ok ? "C2 已接收 " + fmtBytes(size) : "发送被拒绝：" + (last && last.detail ? last.detail : "无详情"));
+      } else if (last){
+        toast((last.ok ? "✓ " : "✕ ") + (last.detail || ""));
+      }
+    }
+  }
+
+  function renderEvents(evs){
+    var log = $("log");
+    while (log.firstChild) log.removeChild(log.firstChild);
+    $("evCount").textContent = evs.length ? evs.length + " 条" : "";
+    if (!evs.length){
+      var e = document.createElement("div"); e.className = "empty-log"; e.textContent = "暂无事件"; log.appendChild(e);
+      lastEvLen = 0; first = false; return;
+    }
+    var newCount = first ? 0 : Math.max(0, evs.length - lastEvLen);
+    for (var i = evs.length - 1; i >= 0; i--){
+      var ev = evs[i] || {};
+      var row = document.createElement("div");
+      row.className = "ev " + (ev.ok ? "ok" : "no") + ((evs.length - 1 - i) < newCount ? " new" : "");
+      var t = document.createElement("time"); t.textContent = ev.time != null ? String(ev.time) : "";
+      var ic = document.createElement("i"); ic.textContent = ev.ok ? "✓" : "✕";
+      var p = document.createElement("p"); p.textContent = ev.detail != null ? String(ev.detail) : "";
+      row.appendChild(t); row.appendChild(ic); row.appendChild(p);
+      log.appendChild(row);
+    }
+    log.scrollTop = 0;
+    lastEvLen = evs.length; first = false;
+  }
+
+  /* ---- packet animation: travels to gate, then outcome decided by real response ---- */
+  var X0 = 168, X1 = 472, GATE = 440, Y = 258, flight = null;
+  function launch(sz){
+    var n = sz >= 1048576 ? 7 : sz >= 65536 ? 5 : 3;
+    var g = $("packets");
+    while (g.firstChild) g.removeChild(g.firstChild);
+    var dots = [];
+    for (var i = 0; i < n; i++){
+      var c = document.createElementNS(SVGNS, "circle");
+      c.setAttribute("r", "5.5"); c.setAttribute("cy", Y); c.setAttribute("cx", X0);
+      c.setAttribute("fill", "#1f6feb"); c.setAttribute("opacity", "0");
+      g.appendChild(c); dots.push({ el: c, delay: i * 110 });
+    }
+    flight = { dots: dots, t0: performance.now(), outcome: null, tOut: 0 };
+    requestAnimationFrame(step);
+  }
+  function resolvePackets(ok){ if (flight && flight.outcome === null){ flight.outcome = ok; flight.tOut = performance.now(); } }
+  function step(now){
+    var f = flight; if (!f) return;
+    var alive = false;
+    f.dots.forEach(function(d){
+      var t = now - f.t0 - d.delay; if (t < 0){ alive = true; return; }
+      var x, op = 1;
+      var holdX = GATE - 14;
+      var base = X0 + Math.min(1, t / 700) * (holdX - X0);
+      if (f.outcome === null){ x = base + (t > 700 ? Math.sin(t / 120) * 3 : 0); alive = true; }
+      else {
+        var td = now - Math.max(f.tOut, f.t0 + d.delay + 700 * 0);
+        if (f.outcome){
+          x = base + Math.min(1, td / 420) * (X1 - base);
+          d.el.setAttribute("fill", "#12a36b");
+          op = x >= X1 - 1 ? Math.max(0, 1 - (td - 420) / 200) : 1;
+        } else {
+          x = base - Math.min(1, td / 500) * 40;
+          d.el.setAttribute("fill", "#e5484d");
+          op = Math.max(0, 1 - td / 500);
+        }
+        if (op > 0) alive = true;
+      }
+      d.el.setAttribute("cx", x.toFixed(1)); d.el.setAttribute("opacity", op.toFixed(2));
+    });
+    if (f.outcome !== null && f.tOut && now - f.tOut < 50){
+      gateFlash(f.outcome);
+    }
+    if (alive) requestAnimationFrame(step);
+    else { var g = $("packets"); while (g.firstChild) g.removeChild(g.firstChild); flight = null; }
+  }
+  var flashed = 0;
+  function gateFlash(ok){
+    if (performance.now() - flashed < 400) return; flashed = performance.now();
+    var g = $("packets"), r = document.createElementNS(SVGNS, "circle");
+    r.setAttribute("cx", ok ? "508" : "452"); r.setAttribute("cy", ok ? "258" : "230");
+    r.setAttribute("fill", "none"); r.setAttribute("stroke", ok ? "#12a36b" : "#e5484d"); r.setAttribute("stroke-width", "3");
+    g.parentNode.appendChild(r);
+    var t0 = performance.now(), delay = ok ? 420 : 0;
+    (function a(now){
+      var t = (now - t0 - delay) / 600;
+      if (t < 0){ requestAnimationFrame(a); return; }
+      if (t >= 1){ r.parentNode && r.parentNode.removeChild(r); return; }
+      r.setAttribute("r", (14 + t * 30).toFixed(1)); r.setAttribute("opacity", (1 - t).toFixed(2));
+      requestAnimationFrame(a);
+    })(t0);
+  }
+
+  /* ---- wiring ---- */
+  var acts = document.querySelectorAll("[data-act]");
+  for (var i = 0; i < acts.length; i++) acts[i].addEventListener("click", function(){ act(this.getAttribute("data-act")); });
+  var segs = document.querySelectorAll("#seg button");
+  for (var j = 0; j < segs.length; j++) segs[j].addEventListener("click", function(){
+    for (var k = 0; k < segs.length; k++) segs[k].classList.remove("sel");
+    this.classList.add("sel"); size = Number(this.getAttribute("data-size"));
+  });
+  $("refresh").addEventListener("click", load);
+  $("errx").addEventListener("click", hideErr);
+  $("quit").addEventListener("click", function(){
+    if (busy || quitted) return;
+    if (!confirm("确定退出演示服务？")) return;
+    setBusy(true);
+    fetch("/quit", { method: "POST", headers: { "X-Norain": HDR } }).then(function(res){
+      if (!res.ok) return res.text().then(function(t){ throw new Error("HTTP " + res.status + (t ? " · " + t.slice(0, 160) : "")); });
+      quitted = true; hideErr(); $("quitmask").classList.add("show");
+      $("topoHint").textContent = "已退出";
+    }).catch(function(e){ showErr("退出失败：" + e.message); })
+      .then(function(){ setBusy(false); });
+  });
+
+  load();
+})();
+</script>
+</body>
+</html>

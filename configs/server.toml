@@ -1,0 +1,5 @@
+[network]
+listen_port = 0
+directory_ttl = 90
+[policy]
+blocked_devices = ["C3"]

@@ -1,0 +1,1 @@
+{"name":"echo","version":"1","sdk":1,"permissions":[],"transport":"authenticated-stream","client":true,"server":true,"datagram":false,"migration":false,"multiplex":false,"platform":["Windows","Linux"],"dependencies":[],"import":false,"export":false}

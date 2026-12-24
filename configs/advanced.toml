@@ -1,0 +1,16 @@
+[network]
+locators = ["s1.example.org", "s2.example.org"]
+identity_ref = "keystore:device"
+relay = "auto"
+[features]
+proxy = true
+mesh = true
+transfer = true
+[access]
+cc_requests = true
+sc_management = false
+rsc_management = false
+screen_view = false
+traffic_stats = false
+[policy]
+default = "deny"
