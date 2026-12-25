@@ -99,6 +99,9 @@ const helpZH = version.Product + ` · 跨平台安全网络工具（客户端 / 
   dns update --config FILE --candidate FILE | dns rollback --config FILE
   dns import --config FILE --dataset geoip:LABEL|geosite:LABEL --source FILE --sha256 HEX
   hy2 serve|forward --config FILE [--home DIR] [--dry-run]
+  proxy forward --protocol direct [--listen 127.0.0.1:PORT]
+  proxy forward --protocol auto|hy2|trojan --endpoint HOST:PORT --pass-env NAME [--sni HOST] [--ca FILE] [--fallback-endpoint HOST:PORT] [--server-direct] [--steam-direct] [--system-proxy --yes]
+  proxy recover --yes
   proxy forward --protocol hy2 --endpoint HOST:PORT --pass AUTH [--ca FILE] [--allow HOST:PORT] [--listen 127.0.0.1:PORT]
     标准 Hysteria 2 通过 QUIC 转发 TCP，旧私有 TCP/TLS 消息头已移除。UDP 请用 hy2 forward。
   netplane inspect | netplane check --cidr CIDR | netplane plan --cidr CIDR [--dns IP]
@@ -214,6 +217,9 @@ Global Flags (supported by all commands):
   dns update --config FILE --candidate FILE | dns rollback --config FILE
   dns import --config FILE --dataset geoip:LABEL|geosite:LABEL --source FILE --sha256 HEX
   hy2 serve|forward --config FILE [--home DIR] [--dry-run]
+  proxy forward --protocol direct [--listen 127.0.0.1:PORT]
+  proxy forward --protocol auto|hy2|trojan --endpoint HOST:PORT --pass-env NAME [--sni HOST] [--ca FILE] [--fallback-endpoint HOST:PORT] [--server-direct] [--steam-direct] [--system-proxy --yes]
+  proxy recover --yes
   proxy forward --protocol hy2 --endpoint HOST:PORT --pass AUTH [--ca FILE] [--allow HOST:PORT] [--listen 127.0.0.1:PORT]
     Standard Hysteria 2 over QUIC for TCP. Legacy private TCP/TLS framing removed. For UDP use hy2 forward.
   netplane inspect | netplane check --cidr CIDR | netplane plan --cidr CIDR [--dns IP]

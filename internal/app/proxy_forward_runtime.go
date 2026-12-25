@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"norain.local/norain/internal/nrp"
+	"norain.local/norain/internal/platform"
 	"norain.local/norain/internal/proto"
 	"norain.local/norain/internal/statefile"
 )
@@ -85,8 +86,16 @@ func (p forwardPlan) serve(parent context.Context, ready func(string)) (Result, 
 	}
 	var done chan error
 	var startErr error
+	var restore func() error
 	err := proto.ServeForward(ctx, p.options, func(addr string) {
 		st.Listen = addr
+		if p.systemProxy {
+			restore, startErr = platform.EnableProxy(addr)
+			if startErr != nil {
+				cancel()
+				return
+			}
+		}
 		if path != "" {
 			if startErr = publish(); startErr != nil {
 				cancel()
@@ -121,6 +130,9 @@ func (p forwardPlan) serve(parent context.Context, ready func(string)) (Result, 
 		}
 	})
 	cancel()
+	if restore != nil {
+		err = errors.Join(err, restore())
+	}
 	if done != nil {
 		err = errors.Join(err, <-done)
 		if own, e := owns(); e != nil && !os.IsNotExist(e) {

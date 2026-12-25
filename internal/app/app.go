@@ -9,6 +9,7 @@ import (
 	"io"
 	"norain.local/norain/internal/config"
 	"norain.local/norain/internal/nrp"
+	"norain.local/norain/internal/platform"
 	"norain.local/norain/internal/version"
 	"os"
 	"os/signal"
@@ -42,6 +43,9 @@ const help = version.Product + ` · 全量候选 / Release Candidate
   dns update --config FILE --candidate FILE | dns rollback --config FILE
   dns import --config FILE --dataset geoip:LABEL|geosite:LABEL --source FILE --sha256 HEX
   hy2 serve|forward --config FILE [--home DIR] [--dry-run]
+  proxy forward --protocol direct [--listen 127.0.0.1:PORT]
+  proxy forward --protocol auto|hy2|trojan --endpoint HOST:PORT --pass-env NAME [--sni HOST] [--ca FILE] [--fallback-endpoint HOST:PORT] [--server-direct] [--steam-direct] [--system-proxy --yes]
+  proxy recover --yes
   proxy forward --protocol hy2 --endpoint HOST:PORT --pass AUTH [--ca FILE] [--allow HOST:PORT] [--listen 127.0.0.1:PORT]
     Standard Hysteria 2 over QUIC for TCP. Legacy private TCP/TLS framing removed. For UDP use hy2 forward.
   netplane inspect | netplane check --cidr CIDR | netplane plan --cidr CIDR [--dns IP] | engines
@@ -99,7 +103,7 @@ func Execute(role string, args []string) (Result, error) {
 	for i := 0; i < len(args); i++ {
 		k := args[i]
 		switch k {
-		case "--config", "--home", "--base", "--port", "--op", "--tcp-exit", "--udp-exit", "--transport", "--accounting",
+		case "--fallback-endpoint", "--sni", "--pass-env", "--config", "--home", "--base", "--port", "--op", "--tcp-exit", "--udp-exit", "--transport", "--accounting",
 			"--protocol", "--listen", "--allow", "--endpoint", "--target",
 			"--user", "--pass", "--cert", "--key", "--ca",
 			"--format", "--input", "--out", "--payload",
@@ -110,7 +114,7 @@ func Execute(role string, args []string) (Result, error) {
 			}
 			i++
 			opts[k] = args[i]
-		case "--json", "--yes", "--dry-run", "--help", "--version", "--udp", "--enable", "--no-env", "--no-open", "--autostart", "--allow-public", "--auto-recover", "--read-only", "--tls", "--no-relay", "--live":
+		case "--steam-direct", "--server-direct", "--system-proxy", "--json", "--yes", "--dry-run", "--help", "--version", "--udp", "--enable", "--no-env", "--no-open", "--autostart", "--allow-public", "--auto-recover", "--read-only", "--tls", "--no-relay", "--live":
 			if flags[k] {
 				return nil, errors.New("INVALID_ARGUMENT")
 			}
@@ -126,6 +130,9 @@ func Execute(role string, args []string) (Result, error) {
 		return nil, errors.New("INVALID_ARGUMENT")
 	}
 	cmd := strings.Join(words, " ")
+	if (opts["--fallback-endpoint"] != "" || opts["--sni"] != "" || opts["--pass-env"] != "" || flags["--steam-direct"] || flags["--server-direct"] || flags["--system-proxy"]) && cmd != "proxy forward" {
+		return nil, errors.New("INVALID_ARGUMENT")
+	}
 	if mode := opts["--accounting"]; mode != "" && (!slices.Contains([]string{"proxy status", "monitor status", "monitor overview", "proxy forward"}, cmd) || !slices.Contains([]string{"both", "client", "exit"}, mode)) {
 		return nil, errors.New("INVALID_ARGUMENT")
 	}
@@ -165,7 +172,7 @@ func Execute(role string, args []string) (Result, error) {
 	if opts["--op"] != "" && cmd != "config apply" && cmd != "config rollback" && !speedCmd && !transferCmd && !netplaneCmd || opts["--port"] != "" && cmd != "start" && !guiCmd && !remoteCmd && !watchdogCmd || opts["--base"] != "" && cmd != "config plan" ||
 		!network && !transaction && !proxyCmd && !monitorExtraCmd && !langCmd && !peerCmd && !debugCmd && !trustSecCmd && !blockCmd && !watchdogCmd && !remoteCmd && !sshCmd && !clientCtrl && !transferCmd && !transferQCmd && !nasCmd && !logsCmd && !guiCmd && !installCmd && !autostartCmd && !caKeyCmd && !adminCmd && !moduleCmd && !signalCmd && !scanCmd && opts["--home"] != "" && cmd != "lab init" && cmd != "identity show" && cmd != "help" && cmd != "commands" && !flags["--help"] ||
 		opts["--config"] != "" && !slices.Contains([]string{"check", "config validate", "config show", "config plan", "config apply"}, cmd) && !routeCmd && !configMut && !guiCmd && cmd != "proxy forward" ||
-		flags["--yes"] && cmd != "lab init" && !scanCmd ||
+		flags["--yes"] && cmd != "lab init" && !scanCmd && cmd != "proxy recover" && !(cmd == "proxy forward" && flags["--system-proxy"]) ||
 		flags["--udp"] && cmd != "proxy forward" && cmd != "proxy serve" && cmd != "proxy test" && cmd != "protocol export" ||
 		flags["--enable"] && cmd != "token serve" && !sshCmd ||
 		flags["--no-env"] && !installCmd ||
@@ -408,6 +415,15 @@ func Execute(role string, args []string) (Result, error) {
 			return nil, err
 		}
 		return runProxyTest(opts, flags)
+	}
+	if cmd == "proxy recover" {
+		if len(opts) != 0 || flags["--dry-run"] || !flags["--yes"] {
+			return nil, errors.New("INVALID_ARGUMENT")
+		}
+		if e := platform.RecoverProxy(); e != nil {
+			return nil, e
+		}
+		return Result{"state": "restored"}, nil
 	}
 	if cmd == "proxy forward" {
 		return runProxyForward(role, opts, flags)

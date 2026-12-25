@@ -1,6 +1,8 @@
 # Norain｜跨平台网络工具
 
-Norain 是用 Go 编写的跨平台网络工具，面向 Windows 和 Linux。当前候选版本为 `1.0.0-rc2`，正式版需另行验收。
+**RC3 原生代理试用版**　请先阅读[本地代理与自动切换说明](docs/sprint/rc3-proxy.md)。使用 `norain proxy forward --protocol direct --listen 127.0.0.1:12080` 可先在本机试用 HTTP 和 SOCKS5。远端代理可选 `hy2`、`trojan` 或 `auto`。以下 RC2 验收记录及虚拟机说明仅供历史参考，本轮实测范围以 RC3 说明为准。
+
+Norain 是用 Go 编写的跨平台网络工具，面向 Windows 和 Linux。当前候选版本为 `1.0.0-rc3`，正式版需另行验收。
 
 ## 运行本轮源码
 
@@ -19,7 +21,7 @@ go run -mod=vendor ./cmd/norain proxy forward --protocol nrp --endpoint S1 --tra
 
 推荐先解压同版平台归档，按[运行指南](scripts/sprint-core.md)检查四个入口。独立桌面程序 `norain-desktop` 随便携包提供。Linux 图形界面需要 Tcl/Tk 8.6 的 wish 及 X11 或 XWayland 会话。
 
-本地构建的安装器仅管理三个命令行组件，Windows 另带登录设置助手。请用 `dist/installer-checksums.txt` 核对文件。安装器未签名，尚未通过真实安装和登录验收。旧版 `1.0.0-rc1` 仍由原安装器维护，新版会阻止覆盖。详见[安装、卸载和离线复建说明](cmd/setup/README.md)。
+本地构建的安装器仅管理三个命令行组件，Windows 另带登录设置助手。请用 `dist/installer-checksums.txt` 核对文件。安装器未签名，尚未通过真实安装和登录验收。旧版 `1.0.0-rc2` 仍由原安装器维护，新版会阻止覆盖。详见[安装、卸载和离线复建说明](cmd/setup/README.md)。
 
 ## 候选版概览
 
@@ -45,7 +47,7 @@ go run -mod=vendor -trimpath ./cmd/verify
 
 - [本机调试与大文件测试](docs/已完成.md#debug) · [单机演示](demo/DESIGN.md) · [Linux 来宾机与双系统验证](scripts/linuxvm/README.md) · [NRP 状态查询示例](examples/reference/main.go)
 - [使用说明书](docs/已完成.md#manual) · [整改与复核记录](docs/未完成.md#fixes) · [证据索引](evidence/README.md) · [构建与复验工具](cmd/verify/main.go)
-- [Windows 发行包](dist/norain-1.0.0-rc2-windows-amd64.zip) · [Linux 发行包](dist/norain-1.0.0-rc2-linux-amd64.tar.gz) · [离线源码包](dist/norain-1.0.0-rc2-source.zip) · [包摘要](dist/rc2-checksums.txt)
+- [Windows 发行包](dist/norain-1.0.0-rc3-windows-amd64.zip) · [Linux 发行包](dist/norain-1.0.0-rc3-linux-amd64.tar.gz) · [离线源码包](dist/norain-1.0.0-rc3-source.zip) · [包摘要](dist/rc2-checksums.txt)
 - [五阶段计划、架构和威胁模型](docs/总目标.md#plan) · [离线构建](docs/已完成.md#phase1) · [回环实验与配置事务](docs/已完成.md#phase2) · [打包工具](cmd/package/main.go)
 - [Go 客户端](cmd/norain/main.go) · [Go 服务端](cmd/norain-server/main.go) · [控制指令组](internal/app/control_cli.go) · [全量配置修改](internal/config/mutate.go) · [自动 PATH 安装](internal/platform/install.go) · [当前 Web 控制台](internal/gui/server.go) · [桌面程序](cmd/norain-desktop/main.go) · [标准协议](internal/proto/) · [控制面](internal/control/) · [文件传输](internal/transfer/) · [远程协助](internal/remote/) · [测速](internal/speedtest/) · [Token 模拟](internal/token/) · [SDK 运行时](internal/sdkrt/) · [独立 SDK 示例](examples/sdk_adapter/main.go)
 - [配置示例与服务端事务样例](configs/) · [配置字段](docs/config-schema.json) · [协议矩阵](internal/app/protocols.json) · [调试与测速任务书](docs/总目标.md#speed)

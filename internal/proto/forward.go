@@ -21,29 +21,31 @@ import (
 // ForwardOptions configures a local SOCKS5/HTTP auto-detecting proxy listener that
 // forwards authorized connections to one upstream or a policy-aware NRP dialer.
 type ForwardOptions struct {
-	VerifyClient   func(net.Conn) bool // Optional local owner check before reading client data.
-	Transport      string              // requested NRP stream transport (tcp, auto, quic or udp)
-	Listen         string              // local bind e.g. 127.0.0.1:1080
-	RemoteProtocol string              // nrp, http, https, socks5, trojan, ss, vless, hy2
-	RemoteEndpoint string              // NRP device ID or upstream host:port
-	Username       string
-	Password       string // or UUID for VLESS, password for Trojan/SS/Hy2
-	CAFile         string
-	ServerName     string
-	Allow          []string
-	DialTarget     func(context.Context, string) (net.Conn, error)
-	DialUDP        func(context.Context, string) (net.Conn, error)
-	UDPMaxPayload  func(context.Context) (int, error)
-	UDPIdle        time.Duration
-	Stats          *ForwardStats
-	Routes         *routing.Policy // Optional immutable NRP routing rules
+	VerifyClient              func(net.Conn) bool // Optional local owner check before reading client data.
+	Transport                 string              // requested NRP stream transport (tcp, auto, quic or udp)
+	Listen                    string              // local bind e.g. 127.0.0.1:1080
+	FallbackEndpoint          string
+	SteamDirect, ServerDirect bool
+	RemoteProtocol            string // direct, auto, nrp, http, https, socks5, trojan, ss, vless, hy2
+	RemoteEndpoint            string // NRP device ID or upstream host:port
+	Username                  string
+	Password                  string // or UUID for VLESS, password for Trojan/SS/Hy2
+	CAFile                    string
+	ServerName                string
+	Allow                     []string
+	DialTarget                func(context.Context, string) (net.Conn, error)
+	DialUDP                   func(context.Context, string) (net.Conn, error)
+	UDPMaxPayload             func(context.Context) (int, error)
+	UDPIdle                   time.Duration
+	Stats                     *ForwardStats
+	Routes                    *routing.Policy // Optional immutable NRP routing rules
 }
 
 // forwardShutdownTimeout bounds how long ServeForward waits for active
 // connection goroutines to exit after closing the listener and all active conns.
 var forwardShutdownTimeout = 5 * time.Second
 
-// ServeForward runs a local dual-protocol (SOCKS5 + HTTP CONNECT) forwarder to RemoteEndpoint.
+// ServeForward accepts SOCKS5, HTTP CONNECT and (for non-NRP clients) HTTP absolute-form requests.
 func ServeForward(ctx context.Context, opt ForwardOptions, ready func(string)) error {
 	listen, err := ForwardListen(opt.Listen)
 	if err != nil {
@@ -65,6 +67,9 @@ func ServeForward(ctx context.Context, opt ForwardOptions, ready func(string)) e
 	if rProto == "" {
 		rProto = ProtocolHTTPS
 	}
+	if (opt.FallbackEndpoint != "" && rProto != "auto") || ((opt.SteamDirect || opt.ServerDirect) && (rProto == "nrp" || rProto == "direct")) {
+		return errors.New("INVALID_ARGUMENT")
+	}
 	if opt.DialUDP != nil || opt.UDPMaxPayload != nil {
 		if rProto != "nrp" || opt.DialUDP == nil || opt.UDPMaxPayload == nil || opt.Transport == "tcp" || opt.Transport == "" {
 			return errors.New("INVALID_ARGUMENT")
@@ -78,8 +83,12 @@ func ServeForward(ctx context.Context, opt ForwardOptions, ready func(string)) e
 		if opt.DialTarget == nil || len(allowed) == 0 || !slices.Contains([]string{"tcp", "quic", "udp", "auto"}, opt.Transport) {
 			return errors.New("INVALID_ARGUMENT")
 		}
+	} else if rProto == "direct" {
+		if opt.RemoteEndpoint != "" || opt.Username != "" || opt.Password != "" || opt.CAFile != "" || opt.ServerName != "" {
+			return errors.New("INVALID_ARGUMENT")
+		}
 	} else {
-		if !slices.Contains([]string{ProtocolHTTP, ProtocolHTTPS, ProtocolSOCKS5, "trojan", "ss", "vless", "hy2"}, rProto) {
+		if !slices.Contains([]string{"auto", ProtocolHTTP, ProtocolHTTPS, ProtocolSOCKS5, "trojan", "ss", "vless", "hy2"}, rProto) {
 			return errors.New("UNSUPPORTED")
 		}
 		if _, err := NormalizeHostPort(opt.RemoteEndpoint); err != nil {
@@ -100,8 +109,9 @@ func ServeForward(ctx context.Context, opt ForwardOptions, ready func(string)) e
 		}
 		stats.exits.Store(&exits)
 	}
+	var automatic *autoUpstream
 	var tlsCfg *tls.Config
-	if rProto == ProtocolHTTPS || rProto == "trojan" || rProto == "vless" || rProto == "hy2" {
+	if rProto == "auto" || rProto == ProtocolHTTPS || rProto == "trojan" || rProto == "vless" || rProto == "hy2" {
 		host, _, _ := net.SplitHostPort(opt.RemoteEndpoint)
 		if opt.ServerName != "" {
 			host = opt.ServerName
@@ -113,6 +123,26 @@ func ServeForward(ctx context.Context, opt ForwardOptions, ready func(string)) e
 		}
 	}
 
+	if rProto == "auto" {
+		if !validHYPassword(opt.Password) {
+			return errors.New("INVALID_ARGUMENT")
+		}
+		if opt.FallbackEndpoint == "" {
+			opt.FallbackEndpoint = opt.RemoteEndpoint
+		}
+		primary, _ := routing.Normalize(opt.RemoteEndpoint)
+		fallback, err := routing.Normalize(opt.FallbackEndpoint)
+		primaryHost, _, _ := net.SplitHostPort(primary)
+		fallbackHost, _, _ := net.SplitHostPort(fallback)
+		if err != nil || primaryHost == "" || primaryHost != fallbackHost {
+			return errors.New("INVALID_ARGUMENT")
+		}
+		automatic = newAutoUpstream(opt, tlsCfg, stats)
+	}
+	local, err := localRules(ctx, opt, rProto)
+	if err != nil {
+		return err
+	}
 	ln, err := net.Listen("tcp", listen)
 	if err != nil {
 		return errors.New("LOCAL_CONFLICT")
@@ -124,6 +154,8 @@ func ServeForward(ctx context.Context, opt ForwardOptions, ready func(string)) e
 
 	dialRemote := func(c context.Context, target string) (net.Conn, error) {
 		switch rProto {
+		case "auto":
+			return automatic.dial(c, target)
 		case "nrp":
 			return opt.DialTarget(c, target)
 		case ProtocolHTTP, ProtocolHTTPS, ProtocolSOCKS5:
@@ -231,6 +263,7 @@ func ServeForward(ctx context.Context, opt ForwardOptions, ready func(string)) e
 			}
 			var target string
 			var replyOK []byte
+			var absolute *http.Request
 			socks := first[0] == 0x05
 			if socks {
 				// Local SOCKS5 handshake
@@ -275,12 +308,22 @@ func ServeForward(ctx context.Context, opt ForwardOptions, ready func(string)) e
 			} else {
 				// Local HTTP CONNECT handshake
 				req, err := http.ReadRequest(br)
-				if err != nil || req.Method != http.MethodConnect || req.RequestURI != req.Host || req.ContentLength != 0 || len(req.TransferEncoding) != 0 {
+				if err == nil && req.Method != http.MethodConnect && rProto != "nrp" {
+					target, err = absoluteTarget(req)
+					if err != nil {
+						stats.denied.Add(1)
+						_, _ = io.WriteString(raw, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+						return
+					}
+					absolute = req
+				} else if err != nil || req.Method != http.MethodConnect || req.RequestURI != req.Host || req.ContentLength != 0 || len(req.TransferEncoding) != 0 {
 					_, _ = io.WriteString(raw, "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")
 					return
 				}
-				target = req.Host
-				replyOK = []byte("HTTP/1.1 200 Connection Established\r\n\r\n")
+				if absolute == nil {
+					target = req.Host
+					replyOK = []byte("HTTP/1.1 200 Connection Established\r\n\r\n")
+				}
 			}
 
 			limited.N = 1<<63 - 1
@@ -318,7 +361,13 @@ func ServeForward(ctx context.Context, opt ForwardOptions, ready func(string)) e
 				}
 			}
 			dialCtx, cancel := context.WithTimeout(stopCtx, 8*time.Second)
-			up, err := dialRemote(dialCtx, target)
+			var up net.Conn
+			if local(target) {
+				path = &stats.direct
+				up, err = dialDirect(dialCtx, target, ln.Addr().String())
+			} else {
+				up, err = dialRemote(dialCtx, target)
+			}
 			cancel()
 			if err != nil {
 				code := forwardError(err)
@@ -341,9 +390,11 @@ func ServeForward(ctx context.Context, opt ForwardOptions, ready func(string)) e
 				return
 			}
 			defer untrackConn(up)
-			if _, err := raw.Write(replyOK); err != nil {
-				_ = up.Close()
-				return
+			if len(replyOK) > 0 {
+				if _, err := raw.Write(replyOK); err != nil {
+					up.Close()
+					return
+				}
 			}
 			_ = raw.SetDeadline(time.Time{})
 			if rProto == "nrp" && path != &stats.direct {
@@ -366,6 +417,10 @@ func ServeForward(ctx context.Context, opt ForwardOptions, ready func(string)) e
 			defer path.active.Add(-1)
 			if path.disconnected.Swap(false) {
 				path.reconnects.Add(1)
+			}
+			if absolute != nil {
+				relayAbsolute(stopCtx, raw, up, absolute, stats, path)
+				return
 			}
 			copyForward(stopCtx, raw, br, up, stats, path)
 		})

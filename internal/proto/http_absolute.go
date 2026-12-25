@@ -5,30 +5,37 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"norain.local/norain/internal/routing"
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"norain.local/norain/internal/routing"
 )
 
 // Absolute-form forwarding is restricted to one HTTP request. An HTTPS
 // proxy protects this hop with TLS. HTTPS origins still require CONNECT.
-func (s *Server) forwardAbsoluteHTTP(ctx context.Context, c net.Conn, req *http.Request) {
-	reject := func(code int) {
-		s.rejected.Add(1)
-		_, _ = fmt.Fprintf(c, "HTTP/1.1 %d %s\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", code, http.StatusText(code))
-	}
+func absoluteTarget(req *http.Request) (string, error) {
 	u := req.URL
 	if u.Scheme != "http" || u.Host == "" || u.User != nil || u.Opaque != "" || u.Fragment != "" || req.Header.Get("Upgrade") != "" || strings.HasSuffix(u.Host, ":") {
-		reject(http.StatusMethodNotAllowed)
-		return
+		return "", routing.ErrTarget
 	}
 	port := u.Port()
 	if port == "" {
 		port = "80"
 	}
-	target, err := routing.Normalize(net.JoinHostPort(u.Hostname(), port))
-	if err != nil || !s.allowSet[target] {
+	return routing.Normalize(net.JoinHostPort(u.Hostname(), port))
+}
+func (s *Server) forwardAbsoluteHTTP(ctx context.Context, c net.Conn, req *http.Request) {
+	reject := func(code int) {
+		s.rejected.Add(1)
+		_, _ = fmt.Fprintf(c, "HTTP/1.1 %d %s\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", code, http.StatusText(code))
+	}
+	target, err := absoluteTarget(req)
+	if err != nil {
+		reject(http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.allowSet[target] {
 		reject(http.StatusForbidden)
 		return
 	}
@@ -102,5 +109,57 @@ func removeProxyHeaders(h http.Header) {
 	}
 	for _, name := range []string{"Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "TE", "Trailer", "Transfer-Encoding", "Upgrade"} {
 		h.Del(name)
+	}
+}
+
+// relayAbsolute sends exactly one origin-form request on the authorized stream.
+// It cannot consult environment proxies, redirect or dial another destination.
+func relayAbsolute(ctx context.Context, raw, up net.Conn, req *http.Request, stats *ForwardStats, path *forwardPath) {
+	defer up.Close()
+	reject := func(code int) {
+		stats.fail("CHANNEL_FAILED")
+		_, _ = fmt.Fprintf(raw, "HTTP/1.1 %d %s\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", code, http.StatusText(code))
+	}
+	deadline := time.Now().Add(2 * time.Minute)
+	raw.SetDeadline(deadline)
+	up.SetDeadline(deadline)
+	if expect := req.Header.Get("Expect"); expect != "" {
+		if !strings.EqualFold(expect, "100-continue") {
+			reject(http.StatusExpectationFailed)
+			return
+		}
+		if _, err := fmt.Fprint(raw, "HTTP/1.1 100 Continue\r\n\r\n"); err != nil {
+			return
+		}
+		req.Header.Del("Expect")
+	}
+	removeProxyHeaders(req.Header)
+	req.RequestURI = ""
+	req.Close = true
+	req.Trailer = nil
+	var used atomic.Bool
+	tr := http.Transport{DisableKeepAlives: true, DisableCompression: true, ResponseHeaderTimeout: 30 * time.Second,
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			if used.Swap(true) {
+				return nil, routing.ErrBlocked
+			}
+			return &absoluteConn{Conn: up, writer: countingWriter{up, &path.tx}}, nil
+		}}
+	defer tr.CloseIdleConnections()
+	res, err := tr.RoundTrip(req.WithContext(ctx))
+	if err != nil {
+		reject(http.StatusBadGateway)
+		return
+	}
+	defer res.Body.Close()
+	if res.StatusCode == http.StatusSwitchingProtocols {
+		reject(http.StatusBadGateway)
+		return
+	}
+	removeProxyHeaders(res.Header)
+	res.Trailer = nil
+	res.Close = true
+	if err = res.Write(countingWriter{raw, &path.rx}); err != nil {
+		stats.fail("CHANNEL_FAILED")
 	}
 }
