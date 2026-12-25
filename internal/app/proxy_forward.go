@@ -18,10 +18,11 @@ import (
 )
 
 type forwardPlan struct {
-	options proto.ForwardOptions
-	home    string
-	lookup  routing.Lookup
-	udp     bool
+	options     proto.ForwardOptions
+	home        string
+	lookup      routing.Lookup
+	udp         bool
+	systemProxy bool
 }
 
 func planForward(role string, opts map[string]string) (forwardPlan, error) {
@@ -38,6 +39,7 @@ func planForward(role string, opts map[string]string) (forwardPlan, error) {
 		p.home = filepath.Join(".lab", role)
 	}
 	p.udp = opts["--udp"] == "true"
+	p.systemProxy = opts["--system-proxy"] == "true"
 	protocol := strings.ToLower(strings.TrimSpace(opts["--protocol"]))
 	if protocol == "" {
 		protocol = proto.ProtocolHTTPS
@@ -53,6 +55,61 @@ func planForward(role string, opts map[string]string) (forwardPlan, error) {
 			p.options.Allow = append(p.options.Allow, target)
 		}
 	}
+	if p.systemProxy && (protocol == "nrp" || protocol == "direct") {
+		return p, errors.New("INVALID_ARGUMENT")
+	}
+	if protocol == "direct" {
+		if endpoint != "" || opts["--user"] != "" || opts["--pass"] != "" || opts["--ca"] != "" || opts["--config"] != "" || opts["--transport"] != "" || p.udp {
+			return p, errors.New("INVALID_ARGUMENT")
+		}
+	}
+	if opts["--pass-env"] != "" || opts["--sni"] != "" || protocol == "auto" {
+		if !slices.Contains([]string{"hy2", "trojan", "auto"}, protocol) || opts["--user"] != "" {
+			return p, errors.New("INVALID_ARGUMENT")
+		}
+		p.options.ServerName = opts["--sni"]
+		if s := p.options.ServerName; s != "" {
+			if _, err := routing.Normalize(net.JoinHostPort(s, "443")); err != nil {
+				return p, errors.New("INVALID_ARGUMENT")
+			}
+		}
+		if env := opts["--pass-env"]; env != "" {
+			if opts["--pass"] != "" || strings.Contains(env, "=") {
+				return p, errors.New("INVALID_ARGUMENT")
+			}
+			p.options.Password = os.Getenv(env)
+			if p.options.Password == "" {
+				return p, errors.New("INVALID_ARGUMENT")
+			}
+		}
+		if p.options.Password == "" {
+			return p, errors.New("INVALID_ARGUMENT")
+		}
+	}
+	if fallback := opts["--fallback-endpoint"]; fallback != "" {
+		if protocol != "auto" {
+			return p, errors.New("INVALID_ARGUMENT")
+		}
+		canonical, e := routing.Normalize(fallback)
+		if e != nil {
+			return p, errors.New("INVALID_ARGUMENT")
+		}
+		h1, _, _ := net.SplitHostPort(canonical)
+		primary, e := routing.Normalize(endpoint)
+		h2, _, _ := net.SplitHostPort(primary)
+		if e != nil || h1 != h2 {
+			return p, errors.New("INVALID_ARGUMENT")
+		}
+		p.options.FallbackEndpoint = canonical
+	}
+	p.options.SteamDirect = opts["--steam-direct"] == "true"
+	p.options.ServerDirect = opts["--server-direct"] == "true"
+	if (p.options.SteamDirect || p.options.ServerDirect) && (protocol == "nrp" || protocol == "direct") {
+		return p, errors.New("INVALID_ARGUMENT")
+	}
+	if protocol == "direct" {
+		return p, nil
+	}
 	if protocol != "nrp" {
 		if protocol == "hy2" {
 			p.options.Transport = "quic"
@@ -63,7 +120,7 @@ func planForward(role string, opts map[string]string) (forwardPlan, error) {
 		if _, err := routing.Normalize(endpoint); err != nil {
 			return p, errors.New("INVALID_ARGUMENT")
 		}
-		if !slices.Contains([]string{"http", "https", "socks5", "trojan", "ss", "vless", "hy2"}, protocol) {
+		if !slices.Contains([]string{"auto", "http", "https", "socks5", "trojan", "ss", "vless", "hy2"}, protocol) {
 			return p, errors.New("UNSUPPORTED")
 		}
 		return p, nil
@@ -164,6 +221,14 @@ func (p forwardPlan) dial(ctx context.Context, target string, lookup routing.Loo
 }
 
 func runProxyForward(role string, opts map[string]string, flags map[string]bool) (Result, error) {
+	if flags["--system-proxy"] && !flags["--dry-run"] && !flags["--yes"] {
+		return nil, errors.New("INVALID_ARGUMENT")
+	}
+	for _, k := range []string{"--steam-direct", "--server-direct", "--system-proxy"} {
+		if flags[k] {
+			opts[k] = "true"
+		}
+	}
 	if flags["--udp"] {
 		opts["--udp"] = "true"
 	}
@@ -172,7 +237,15 @@ func runProxyForward(role string, opts map[string]string, flags map[string]bool)
 		if err != nil {
 			return nil, err
 		}
-		return Result{"accounting": snapshotAccounting(opts["--accounting"], proto.ForwardSnapshot{}), "action": "proxy_forward", "udp": p.udp, "transport": p.options.Transport, "listen": p.options.Listen, "protocol": p.options.RemoteProtocol, "remote_protocol": p.options.RemoteProtocol, "remote_endpoint": p.options.RemoteEndpoint, "allow": p.options.Allow, "applied": false, "network_io": false}, nil
+		return Result{
+			"accounting": snapshotAccounting(opts["--accounting"], proto.ForwardSnapshot{}),
+			"action":     "proxy_forward", "listen": p.options.Listen, "allow": p.options.Allow,
+			"steam_direct": p.options.SteamDirect, "server_direct": p.options.ServerDirect,
+			"system_proxy": p.systemProxy, "fallback_endpoint": p.options.FallbackEndpoint,
+			"udp": p.udp, "transport": p.options.Transport, "protocol": p.options.RemoteProtocol,
+			"remote_protocol": p.options.RemoteProtocol, "remote_endpoint": p.options.RemoteEndpoint,
+			"applied": false, "network_io": false,
+		}, nil
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()

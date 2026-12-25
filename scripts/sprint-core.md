@@ -1,4 +1,6 @@
-# Norain 1.0.0-rc2 便携包
+# Norain 1.0.0-rc3 便携包
+
+**RC3 原生代理试用版**　请先阅读[本地代理与自动切换说明](docs/sprint/rc3-proxy.md)。使用 `norain proxy forward --protocol direct --listen 127.0.0.1:12080` 可先在本机试用 HTTP 和 SOCKS5。远端代理可选 `hy2`、`trojan` 或 `auto`。以下 RC2 验收记录及虚拟机说明仅供历史参考，本轮实测范围以 RC3 说明为准。
 
 本包适用于 Windows x64 或 Linux x86-64。解压至新目录，在包含 `dist` 和 `configs` 的目录打开终端。程序可以直接运行。以下命令只检查配置并显示版本，不会启动服务或更改系统设置。
 
@@ -30,7 +32,7 @@ bin=./dist/linux-amd64
 
 桌面预览命令应报告 `applied=false`。要打开独立桌面窗口，在 Windows 执行 `& "$bin\norain-desktop.exe"`，在 Linux 执行 `"$bin/norain-desktop"`。Linux 需 X11 或 XWayland 图形会话及 Tcl/Tk 8.6 的 wish，运行时不随包分发。无图形环境可继续使用命令行。
 
-完整交付的 `dist` 还包含两个离线安装助手，仅管理三个命令行组件，Windows 另含登录设置助手。安装器未签名，未在真实系统安装或卸载。操作前核对 `dist/installer-checksums.txt`。旧版 `1.0.0-rc1` 仍由同版安装器维护，禁止直接覆盖。参阅源码包内的 `cmd/setup/README.md`。
+完整交付的 `dist` 还包含两个离线安装助手，仅管理三个命令行组件，Windows 另含登录设置助手。安装器未签名，未在真实系统安装或卸载。操作前核对 `dist/installer-checksums.txt`。旧版 `1.0.0-rc2` 仍由同版安装器维护，禁止直接覆盖。参阅源码包内的 `cmd/setup/README.md`。
 
 ## 从配置检查进入实验
 
@@ -54,7 +56,7 @@ Linux 若已有临时实验身份，可在解压根目录使用以下命令。�
 - [文件](docs/sprint/files.md)、[多协议](docs/sprint/multiprotocol.md)、[互操作](docs/sprint/interop.md) 和 [跨机实验范围](docs/sprint/remote.md) 记录各项验证的条件和边界。
 - [依赖与许可证](docs/sprint/dependencies.md) 说明程序使用的第三方模块及随包许可文件。
 
-运行包中的部分相对链接指向源码文件。历史记录可能指向上一轮的 `dist` 和 `evidence`，请在相应历史版本交付中查看。请解压与平台归档同目录的 `norain-1.0.0-rc2-source.zip`，在其 `docs/sprint` 下打开同名文档查看源码链接，并在源码根目录执行 Go 测试命令。验证日志位于完整交付目录的 `evidence/rc2`。
+运行包中的部分相对链接指向源码文件。历史记录可能指向上一轮的 `dist` 和 `evidence`，请在相应历史版本交付中查看。请解压与平台归档同目录的 `norain-1.0.0-rc3-source.zip`，在其 `docs/sprint` 下打开同名文档查看源码链接，并在源码根目录执行 Go 测试命令。验证日志位于完整交付目录的 `evidence/rc2`。
 
 ## 核对交付文件
 
@@ -75,7 +77,7 @@ Get-Content .\rc2-checksums.txt,.\installer-checksums.txt | ForEach-Object {
 
 ## 离线复验
 
-解压完整交付中的 `dist/norain-1.0.0-rc2-source.zip`，从源码根目录运行。使用 Go 1.27.5 和随包的 vendor 依赖。先在 Windows PowerShell 执行 `$env:GOPROXY='off'` 和 `$env:GOTOOLCHAIN='local'`，或在 Linux 执行 `export GOPROXY=off GOTOOLCHAIN=local`。
+解压完整交付中的 `dist/norain-1.0.0-rc3-source.zip`，从源码根目录运行。使用 Go 1.27.5 和随包的 vendor 依赖。先在 Windows PowerShell 执行 `$env:GOPROXY='off'` 和 `$env:GOTOOLCHAIN='local'`，或在 Linux 执行 `export GOPROXY=off GOTOOLCHAIN=local`。
 
 ```sh
 go run -mod=vendor -trimpath ./cmd/verify
