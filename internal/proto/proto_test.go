@@ -269,10 +269,16 @@ func TestTCPForward(t *testing.T) {
 	echoAddr, stopEcho := startTCPEcho(t)
 	defer stopEcho()
 
+	// The peer can echo data before the sending goroutine returns from
+	// Write and publishes its counters. Wait for both relay directions.
+	finished := make(chan struct{}, 1)
 	srv, fwdAddr, stopFwd := startServer(t, Options{
 		Protocol: ProtocolTCP,
 		Listen:   "127.0.0.1:0",
 		Allow:    []string{echoAddr},
+		OnFlow: func(_, _, _, _, _ string, _, _ uint64, _ time.Duration) {
+			finished <- struct{}{}
+		},
 	})
 	defer stopFwd()
 
@@ -284,7 +290,12 @@ func TestTCPForward(t *testing.T) {
 	if err != nil || !res.Match || res.BytesSent != len(payload) {
 		t.Fatalf("tcp forward failed: res=%+v err=%v", res, err)
 	}
-	if srv.Stats().BytesTX < uint64(len(payload)) {
+	select {
+	case <-finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("TCP relay did not finish")
+	}
+	if srv.Stats().BytesTX != uint64(len(payload)) || srv.Stats().BytesRX != uint64(len(payload)) {
 		t.Fatalf("missing tx bytes: %+v", srv.Stats())
 	}
 }

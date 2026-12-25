@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -80,7 +81,18 @@ func NormalizeTarget(target string) string {
 	if target == "" {
 		return ""
 	}
-	return filepath.ToSlash(filepath.Clean(filepath.FromSlash(target)))
+	p := filepath.Clean(filepath.FromSlash(target))
+	// Older Windows download checkpoints may contain a short directory
+	// alias. Resolve it on both sides of an ownership comparison. Never
+	// resolve remote-relative targets, UNC paths, or the final file.
+	if runtime.GOOS == "windows" && filepath.IsAbs(p) && len(filepath.VolumeName(p)) == 2 {
+		if dir := filepath.Dir(p); strings.Contains(dir, "~") {
+			if real, err := filepath.EvalSymlinks(dir); err == nil {
+				p = filepath.Join(real, filepath.Base(p))
+			}
+		}
+	}
+	return filepath.ToSlash(p)
 }
 
 func tryLockStage(key string) bool {
