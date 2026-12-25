@@ -1295,6 +1295,19 @@ func releaseDownloadStage(store *transfer.StagingStore, h *transfer.StagingHandl
 	h.Release()
 }
 
+// Keep the lock and staging key identical for short and long directory
+// names. Resolve only the parent: the destination must not yet exist.
+func downloadTargetKey(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return path
+	}
+	if dir, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
+		return filepath.Join(dir, filepath.Base(abs))
+	}
+	return abs
+}
+
 // resumeTransferTask re-validates preconditions, handshakes with the peer, and spawns
 // a background transfer worker tracked by s.transferWG only after peer confirmation.
 func (s *Service) resumeTransferTask(taskID string) (Object, error) {
@@ -1487,10 +1500,7 @@ func (s *Service) resumeTransferTask(taskID string) (Object, error) {
 		return Object{"task": retTask, "resumed": true, "resumed_from": startOffset}, nil
 
 	case "get":
-		lk := localPath
-		if abs, err := filepath.Abs(localPath); err == nil {
-			lk = abs
-		}
+		lk := downloadTargetKey(localPath)
 		if !s.acquireTarget(lk) {
 			return nil, errors.New("BUSY")
 		}
@@ -1783,10 +1793,7 @@ func (s *Service) getFileLive(target, srcRel, dstPath, pathMode, taskID string) 
 		cancel()
 	}()
 
-	lockKey := dstPath
-	if abs, err := filepath.Abs(dstPath); err == nil {
-		lockKey = abs
-	}
+	lockKey := downloadTargetKey(dstPath)
 	if !s.acquireTarget(lockKey) {
 		return nil, errors.New("BUSY")
 	}

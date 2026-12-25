@@ -235,6 +235,12 @@ func Serve(ctx context.Context, opt Options, ready func(addr string)) error {
 	if err := os.MkdirAll(absRoot, 0700); err != nil {
 		return err
 	}
+	// SafePath resolves the root too. Use the same spelling when computing
+	// relative paths for trash metadata, including on Windows 8.3 paths.
+	absRoot, err = filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return err
+	}
 
 	ln, err := net.Listen("tcp", opt.Listen)
 	if err != nil {
