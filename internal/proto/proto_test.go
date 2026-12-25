@@ -74,6 +74,24 @@ func startServer(t *testing.T, opt Options) (*Server, string, func()) {
 	}
 }
 
+// A successful echo can arrive before the writing goroutine has published
+// its counters. The server releases its active slot only after both relay
+// directions return. All probes must already have closed their connections.
+func settledStats(t *testing.T, srv *Server) Stats {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		st := srv.Stats()
+		if st.Active == 0 {
+			return st
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("relay did not finish: %+v", st)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestHTTPConnectAndAuth(t *testing.T) {
 	echoAddr, stopEcho := startTCPEcho(t)
 	defer stopEcho()
@@ -123,7 +141,7 @@ func TestHTTPConnectAndAuth(t *testing.T) {
 		t.Fatalf("expected POLICY_DENIED for disallowed target, got %v", err)
 	}
 
-	st := srv.Stats()
+	st := settledStats(t, srv)
 	if st.Total < 3 || st.Rejected < 2 || st.BytesTX == 0 || st.BytesRX == 0 {
 		t.Fatalf("unexpected stats: %+v", st)
 	}
@@ -259,7 +277,7 @@ func TestSOCKS5TCPAndUDP(t *testing.T) {
 		t.Fatalf("expected POLICY_DENIED for bad socks5 auth, got %v", err)
 	}
 
-	st := srv.Stats()
+	st := settledStats(t, srv)
 	if !st.UDPEnabled || st.BytesTX == 0 || st.BytesRX == 0 {
 		t.Fatalf("unexpected socks5 stats: %+v", st)
 	}
@@ -269,16 +287,10 @@ func TestTCPForward(t *testing.T) {
 	echoAddr, stopEcho := startTCPEcho(t)
 	defer stopEcho()
 
-	// The peer can echo data before the sending goroutine returns from
-	// Write and publishes its counters. Wait for both relay directions.
-	finished := make(chan struct{}, 1)
 	srv, fwdAddr, stopFwd := startServer(t, Options{
 		Protocol: ProtocolTCP,
 		Listen:   "127.0.0.1:0",
 		Allow:    []string{echoAddr},
-		OnFlow: func(_, _, _, _, _ string, _, _ uint64, _ time.Duration) {
-			finished <- struct{}{}
-		},
 	})
 	defer stopFwd()
 
@@ -290,13 +302,9 @@ func TestTCPForward(t *testing.T) {
 	if err != nil || !res.Match || res.BytesSent != len(payload) {
 		t.Fatalf("tcp forward failed: res=%+v err=%v", res, err)
 	}
-	select {
-	case <-finished:
-	case <-time.After(5 * time.Second):
-		t.Fatal("TCP relay did not finish")
-	}
-	if srv.Stats().BytesTX != uint64(len(payload)) || srv.Stats().BytesRX != uint64(len(payload)) {
-		t.Fatalf("missing tx bytes: %+v", srv.Stats())
+	st := settledStats(t, srv)
+	if st.BytesTX != uint64(len(payload)) || st.BytesRX != uint64(len(payload)) {
+		t.Fatalf("incorrect relay counters: %+v", st)
 	}
 }
 
