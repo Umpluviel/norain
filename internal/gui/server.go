@@ -135,8 +135,12 @@ func Serve(ctx context.Context, opt Options, ready func(url string, token string
 			return
 		}
 		home := r.URL.Query().Get("home")
+		view := "status"
+		if r.URL.Query().Get("view") == "overview" {
+			view = "overview"
+		}
 		sendSnap := func() {
-			args := []string{"monitor", "status"}
+			args := []string{"monitor", view}
 			if home != "" {
 				args = append(args, "--home", home)
 			}

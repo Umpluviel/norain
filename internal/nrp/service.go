@@ -79,23 +79,39 @@ func Call(n *Node, address Address, request Object) (Object, error) {
 		return nil, errors.New("TARGET_UNAVAILABLE")
 	}
 	defer conn.Close()
+	return callOnConn(n, address, request, conn)
+}
+
+func callOnConn(n *Node, address Address, request Object, conn net.Conn) (Object, error) {
+	var err error
 	action, _ := request["action"].(string)
 	longTransfer := isLongTransferAction(action)
-	if longTransfer {
-		if transferControlTimeout > 0 {
-			_ = conn.SetDeadline(time.Now().Add(transferControlTimeout))
-		} else {
-			_ = conn.SetDeadline(time.Time{})
-		}
-	}
 	msg := Object{"network": n.Network, "version": 1, "operation_id": ID()}
 	for k, v := range request {
 		if _, reserved := msg[k]; !reserved {
 			msg[k] = v
 		}
 	}
+	if longTransfer {
+		// Only the small control frame uses the normal RPC write budget.
+		// A blocked or partial request is not a lost transfer reply.
+		if err := conn.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			return nil, err
+		}
+	}
 	if err = Send(conn, msg); err != nil {
 		return nil, err
+	}
+	if longTransfer {
+		// The operation can now have taken effect. By default a long transfer
+		// has no short reply cutoff; the data stream has its own idle deadline.
+		var deadline time.Time
+		if transferControlTimeout > 0 {
+			deadline = time.Now().Add(transferControlTimeout)
+		}
+		if err := conn.SetReadDeadline(deadline); err != nil {
+			return nil, errors.New("RESULT_UNKNOWN")
+		}
 	}
 	reply, err := Receive(conn)
 	if err != nil {
@@ -134,6 +150,12 @@ type activeTransfer struct {
 }
 
 type Service struct {
+	tcpExit         *tcpExit
+	udpExit         *tcpExit
+	ipHandler       func(context.Context, string, net.Conn)
+	ipSlots         chan struct{}
+	muxActive       atomic.Int32
+	disableRelay    bool
 	ctx             context.Context
 	settings        Settings
 	healthOnly      bool
@@ -149,6 +171,7 @@ type Service struct {
 	store           *control.Store
 	signals         []SignalEvent
 	activeTargets   map[string]struct{}
+	transferMu      sync.Mutex
 	activeTransfers map[string]*activeTransfer
 	transferWG      sync.WaitGroup
 }
@@ -162,18 +185,18 @@ func (s *Service) serviceContext() context.Context {
 
 func (s *Service) registerActiveTransfer(taskID string, cancel context.CancelFunc) *activeTransfer {
 	at := &activeTransfer{cancel: cancel, done: make(chan struct{})}
-	s.mu.Lock()
+	s.transferMu.Lock()
 	if s.activeTransfers == nil {
 		s.activeTransfers = map[string]*activeTransfer{}
 	}
 	s.activeTransfers[taskID] = at
-	s.mu.Unlock()
+	s.transferMu.Unlock()
 	return at
 }
 
 func (s *Service) tryRegisterActiveTransfer(taskID string, cancel context.CancelFunc) (*activeTransfer, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.transferMu.Lock()
+	defer s.transferMu.Unlock()
 	if s.activeTransfers == nil {
 		s.activeTransfers = map[string]*activeTransfer{}
 	}
@@ -186,17 +209,17 @@ func (s *Service) tryRegisterActiveTransfer(taskID string, cancel context.Cancel
 }
 
 func (s *Service) unregisterActiveTransfer(taskID string, at *activeTransfer) {
-	s.mu.Lock()
+	s.transferMu.Lock()
 	if cur, ok := s.activeTransfers[taskID]; ok && (at == nil || cur == at) {
 		delete(s.activeTransfers, taskID)
 	}
-	s.mu.Unlock()
+	s.transferMu.Unlock()
 }
 
 func (s *Service) cancelActiveTransfer(taskID, reason string) (*activeTransfer, bool) {
-	s.mu.Lock()
+	s.transferMu.Lock()
 	at, ok := s.activeTransfers[taskID]
-	s.mu.Unlock()
+	s.transferMu.Unlock()
 	if !ok {
 		return nil, false
 	}
@@ -278,8 +301,20 @@ func (s *Service) process(peer, remoteHost, peerRole string, r Object) (Object, 
 		return nil, errors.New("POLICY_DENIED")
 	}
 	switch action {
+	case "exit_capabilities":
+		if !server || peerRole != "client" || s.isolated.Load() || len(r) != 4 {
+			return nil, errors.New("POLICY_DENIED")
+		}
+		return s.exitFeatures(), nil
 	case "status":
-		return Object{"state": "running", "role": s.node.RoleName(), "tls": "TLS1.3", "capabilities": []string{"status", "directory-v1", "relay-e2e-v1", "grants-v1", "transfer-v1", "signal-v1"}, "port": s.address.Port, "relay_bytes": s.relayBytes.Load(), "isolated": s.isolated.Load()}, nil
+		status := Object{"state": "running", "role": s.node.RoleName(), "tls": "TLS1.3", "capabilities": []string{"status", "directory-v1", "relay-e2e-v1", "grants-v1", "transfer-v1", "signal-v1", "tcp-connect-v1"}, "port": s.address.Port, "relay_bytes": s.relayBytes.Load(), "isolated": s.isolated.Load()}
+		if self {
+			status["tcp_exit"] = s.tcpExitStatus()
+			status["udp_exit"] = s.exitStatus(s.udpExit, "udp_connect")
+			status["quic_sessions"] = s.muxActive.Load()
+		}
+		status["relay_enabled"] = server && !s.disableRelay && !s.healthOnly && !s.isolated.Load()
+		return status, nil
 	case "signal_recv":
 		if s.isolated.Load() {
 			return nil, errors.New("POLICY_DENIED")
@@ -438,6 +473,17 @@ func (s *Service) process(peer, remoteHost, peerRole string, r Object) (Object, 
 		return Object{"registered": s.node.Device, "locator": a.Device, "ttl_seconds": reply["ttl_seconds"]}, nil
 	case "peers":
 		return Object{"clients": s.active(), "locators": s.servers()}, nil
+	case "tcp_exit_lookup":
+		target, _ := r["target"].(string)
+		if server || s.isolated.Load() || slices.Contains(s.settings.Blocked, target) {
+			return nil, errors.New("POLICY_DENIED")
+		}
+		for _, a := range s.servers() {
+			if a.Device == target {
+				return Object{"target": target, "host": a.Host, "port": a.Port}, nil
+			}
+		}
+		return nil, errors.New("TARGET_UNAVAILABLE")
 	case "request_send":
 		target, _ := r["target"].(string)
 		grantAction, _ := r["grant_action"].(string)
@@ -505,7 +551,7 @@ func (s *Service) process(peer, remoteHost, peerRole string, r Object) (Object, 
 		}
 		return s.getFileLive(target, srcRel, dstPath, pathMode, taskID)
 	case "transfer_status":
-		list, err := transfer.ListTasks(s.node.Home)
+		list, err := s.onlineTasks()
 		if err != nil {
 			return nil, err
 		}
@@ -534,7 +580,7 @@ func (s *Service) process(peer, remoteHost, peerRole string, r Object) (Object, 
 			}
 			st, ok, err := transfer.GetTask(s.node.Home, taskID)
 			if err != nil {
-				return nil, err
+				return nil, transferQueueError(err)
 			}
 			if !ok {
 				return nil, errors.New("TARGET_UNAVAILABLE")
@@ -544,13 +590,13 @@ func (s *Service) process(peer, remoteHost, peerRole string, r Object) (Object, 
 			}
 			st, err = transfer.UpdateTaskStatus(s.node.Home, taskID, "cancelled")
 			if err != nil {
-				return nil, err
+				return nil, transferQueueError(err)
 			}
 			return Object{"task": st, "cancelled_live": true}, nil
 		}
 		st, err := transfer.UpdateTaskStatus(s.node.Home, taskID, "cancelled")
 		if err != nil {
-			return nil, err
+			return nil, transferQueueError(err)
 		}
 		return Object{"task": st, "cancelled_live": false}, nil
 	case "transfer_pause":
@@ -569,7 +615,7 @@ func (s *Service) process(peer, remoteHost, peerRole string, r Object) (Object, 
 			}
 			st, ok, err := transfer.GetTask(s.node.Home, taskID)
 			if err != nil {
-				return nil, err
+				return nil, transferQueueError(err)
 			}
 			if !ok {
 				return nil, errors.New("TARGET_UNAVAILABLE")
@@ -579,13 +625,13 @@ func (s *Service) process(peer, remoteHost, peerRole string, r Object) (Object, 
 			}
 			st, err = transfer.UpdateTaskStatus(s.node.Home, taskID, "paused")
 			if err != nil {
-				return nil, err
+				return nil, transferQueueError(err)
 			}
 			return Object{"task": st, "paused_live": true}, nil
 		}
 		st, err := transfer.UpdateTaskStatus(s.node.Home, taskID, "paused")
 		if err != nil {
-			return nil, err
+			return nil, transferQueueError(err)
 		}
 		return Object{"task": st, "paused_live": false}, nil
 	case "transfer_resume":
@@ -730,6 +776,10 @@ func (s *Service) handle(raw net.Conn, stop context.CancelFunc) {
 		s.handleTunnelOpen(conn, peer, req)
 		return
 	}
+	if req["action"] == "tcp_connect" {
+		s.handleTCPConnect(conn, peer, peerRole, req, "tcp")
+		return
+	}
 	if action, _ := req["action"].(string); isLongTransferAction(action) {
 		_ = conn.SetDeadline(time.Time{})
 	}
@@ -764,6 +814,48 @@ func Serve(parent context.Context, n *Node, port int, ready func(Address)) error
 }
 
 func ServeHost(parent context.Context, n *Node, bindHost string, port int, ready func(Address)) error {
+	return ServeHostTCP(parent, n, bindHost, port, ready, TCPPolicy{})
+}
+
+// ServeHostTCP explicitly enables a TCP exit on a server. Zero policy is disabled.
+func ServeHostTCP(parent context.Context, n *Node, bindHost string, port int, ready func(Address), policy TCPPolicy) error {
+	return ServeHostWithOptions(parent, n, bindHost, port, ready, ServiceOptions{TCPExit: policy})
+}
+
+// ServiceOptions applies to this invocation only. The zero value preserves
+// the existing directory and relay service, with no TCP exit.
+type ServiceOptions struct {
+	TCPExit      TCPPolicy
+	UDPExit      TCPPolicy
+	IPHandler    func(context.Context, string, net.Conn)
+	DisableRelay bool
+	EnableQUIC   bool
+}
+
+func ServeHostWithOptions(parent context.Context, n *Node, bindHost string, port int, ready func(Address), options ServiceOptions) error {
+	if n == nil {
+		return errors.New("INVALID_ARGUMENT")
+	}
+	if options.DisableRelay && !n.IsServer() {
+		return errors.New("POLICY_DENIED")
+	}
+	exit, err := options.TCPExit.compile()
+	if err != nil {
+		return err
+	}
+	udpExit, err := options.UDPExit.compile()
+	if err != nil {
+		return err
+	}
+	if (udpExit != nil || options.IPHandler != nil) && (!n.IsServer() || udpExit != nil && udpExit.clients[n.Device] != nil) {
+		return errors.New("POLICY_DENIED")
+	}
+	if options.EnableQUIC && exit == nil && udpExit == nil && options.IPHandler == nil || !options.EnableQUIC && (udpExit != nil || options.IPHandler != nil) {
+		return errors.New("INVALID_SETTINGS")
+	}
+	if exit != nil && (!n.IsServer() || exit.clients[n.Device] != nil) {
+		return errors.New("POLICY_DENIED")
+	}
 	if bindHost == "" {
 		bindHost = Host
 	}
@@ -799,9 +891,25 @@ func ServeHost(parent context.Context, n *Node, bindHost string, port int, ready
 		return errors.New("LOCAL_CONFLICT")
 	}
 	defer listener.Close()
+	var quicListener *quicExitListener
+	if options.EnableQUIC {
+		quicListener, err = listenQUICExit(n, listener.Addr().(*net.TCPAddr), udpExit != nil || options.IPHandler != nil)
+		if err != nil {
+			return err
+		}
+		defer quicListener.close()
+		if exit != nil {
+			exit.quicEnabled = true
+		}
+		if udpExit != nil {
+			udpExit.quicEnabled = true
+		}
+	}
 	ctx, stop := context.WithCancel(parent)
 	defer stop()
 	s := &Service{
+		tcpExit: exit, udpExit: udpExit, ipHandler: options.IPHandler, ipSlots: make(chan struct{}, 8),
+		disableRelay:    options.DisableRelay,
 		ctx:             ctx,
 		settings:        state.Current,
 		node:            n,
@@ -819,6 +927,10 @@ func ServeHost(parent context.Context, n *Node, bindHost string, port int, ready
 	defer os.Remove(path)
 	ready(s.address)
 	var wg sync.WaitGroup
+	var quicErr error
+	if quicListener != nil {
+		wg.Go(func() { quicErr = s.serveQUIC(quicListener, stop) })
+	}
 	wg.Go(func() { <-ctx.Done(); listener.Close() })
 	wg.Go(func() {
 		ticker := time.NewTicker(15 * time.Second)
@@ -861,6 +973,9 @@ func ServeHost(parent context.Context, n *Node, bindHost string, port int, ready
 	stop()
 	wg.Wait()
 	s.transferWG.Wait()
+	if err == nil {
+		return quicErr
+	}
 	return err
 }
 

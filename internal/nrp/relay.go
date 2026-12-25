@@ -1,6 +1,7 @@
 package nrp
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"io"
@@ -107,8 +108,12 @@ func (s *Service) handleRelay(conn *tls.Conn, peer string, req Object) {
 		}
 		_ = Send(conn, reply)
 	}
-	if !s.node.IsServer() || s.healthOnly {
+	if !s.node.IsServer() || s.healthOnly || s.disableRelay || s.isolated.Load() {
 		sendErr("POLICY_DENIED")
+		return
+	}
+	if req["network"] != s.node.Network || req["version"] != float64(1) {
+		sendErr("INCOMPATIBLE")
 		return
 	}
 	target, _ := req["target"].(string)
@@ -133,12 +138,15 @@ func (s *Service) handleRelay(conn *tls.Conn, peer string, req Object) {
 	if targetHost == "" {
 		targetHost = Host
 	}
-	up, err := net.DialTimeout("tcp", net.JoinHostPort(targetHost, strconv.Itoa(targetAddr.Port)), 5*time.Second)
+	dialer := net.Dialer{Timeout: 5 * time.Second}
+	up, err := dialer.DialContext(s.serviceContext(), "tcp", net.JoinHostPort(targetHost, strconv.Itoa(targetAddr.Port)))
 	if err != nil {
 		sendErr("TARGET_UNAVAILABLE")
 		return
 	}
 	defer up.Close()
+	stopUp := context.AfterFunc(s.serviceContext(), func() { _ = up.Close() })
+	defer stopUp()
 	reply := Object{"state": "relayed", "target": target, "device": s.node.Device, "version": 1}
 	if len(opID) == 32 {
 		reply["operation_id"] = opID

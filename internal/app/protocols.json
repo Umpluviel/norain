@@ -19,10 +19,11 @@
     "interop_plan": "curl + Go net/http + Squid",
     "components": "Go net/http + curl",
     "formats_planned": "URL,mihomo,TOML,standalone",
-    "limits": "明文，仅 CONNECT，回环白名单；Squid 实机待后续",
+    "limits": "明文，仅 CONNECT。Go net/http 客户端已测回环认证与目标拒绝，普通转发和独立服务端互通待验",
     "status": "native-lab",
     "evidence": [
       "internal/proto/proto_test.go",
+      "internal/proto/standard_clients_test.go",
       "evidence/phase2/tests.txt"
     ],
     "phase": 2
@@ -48,10 +49,11 @@
     "interop_plan": "curl + Go crypto/tls + Squid TLS",
     "components": "Go crypto/tls + curl + Go net/http",
     "formats_planned": "URL,mihomo,TOML,standalone",
-    "limits": "强制 TLS 1.3 与 CA 校验，拒绝跳过证书校验",
+    "limits": "TLS 1.3，仅 CONNECT。Go net/http 客户端已测回环双层 TLS，普通转发和独立服务端互通待验",
     "status": "native-lab",
     "evidence": [
       "internal/proto/proto_test.go",
+      "internal/proto/standard_clients_test.go",
       "evidence/phase2/tests.txt"
     ],
     "phase": 2
@@ -77,10 +79,11 @@
     "interop_plan": "curl + Go net/http + Dante",
     "components": "Go net + curl",
     "formats_planned": "URL,mihomo,TOML,standalone",
-    "limits": "UDP ASSOCIATE 与 TCP 均已测，口令不提供传输加密",
+    "limits": "Go net/http 客户端已测回环 CONNECT、用户名口令认证与目标拒绝。UDP ASSOCIATE 仅有项目内自测，口令不提供传输加密",
     "status": "native-lab",
     "evidence": [
       "internal/proto/proto_test.go",
+      "internal/proto/standard_clients_test.go",
       "evidence/phase2/tests.txt"
     ],
     "phase": 2
@@ -96,13 +99,13 @@
       "linux"
     ],
     "transport": "QUIC",
-    "capabilities": [],
-    "interop_plan": "hysteria",
-    "components": "hysteria",
+    "capabilities": ["tcp-stream", "udp-datagram", "password-auth", "tls-verification", "target-allowlist", "hy2-uri"],
+    "interop_plan": "SagerNet sing-quic v0.7.1",
+    "components": "github.com/apernet/hysteria/core/v2 v2.14.1",
     "formats_planned": "hy2 URI,mihomo",
-    "limits": "TLS1.3，UDP 转发独立测",
-    "status": "pending",
-    "evidence": [],
+    "limits": "Windows 回环与独立实现双向验证了标准 HY2 的 TCP、UDP、证书和密码校验、重启后新连接。旧私有 TCP/TLS 消息头已移除。不覆盖外网、端口跳跃或混淆。",
+    "status": "native-lab",
+    "evidence": ["docs/sprint/hy2.md", "internal/proto/hy2_interop_test.go", "internal/proto/hy2_cli_interop_test.go"],
     "phase": 3
   },
   "Trojan": {
@@ -120,7 +123,7 @@
     "interop_plan": "sing-box",
     "components": "sing-box",
     "formats_planned": "URI,mihomo",
-    "limits": "禁用跳过证书校验，UDP 待验",
+    "limits": "内置 TLS 1.3 TCP 原型，独立对端版本与 TCP、UDP 双向互通待验",
     "status": "pending",
     "evidence": [],
     "phase": 3
@@ -140,7 +143,7 @@
     "interop_plan": "shadowsocks-rust",
     "components": "shadowsocks-rust",
     "formats_planned": "SIP002,mihomo",
-    "limits": "只计划 AEAD，拒绝旧式流密码",
+    "limits": "AEAD 2022 是验收目标。现有传统 AEAD TCP 实验不覆盖 2022，TCP 与 UDP 均待独立验证",
     "status": "pending",
     "evidence": [],
     "phase": 3
@@ -160,7 +163,7 @@
     "interop_plan": "Xray",
     "components": "Xray",
     "formats_planned": "URI,mihomo",
-    "limits": "不允许无保护传输，UDP 待验",
+    "limits": "内置 v0 + TLS 1.3 TCP 原型。独立对端版本、flow、传输组合与 UDP 封装待验",
     "status": "pending",
     "evidence": [],
     "phase": 3
@@ -224,12 +227,15 @@
     ],
     "transport": "UDP",
     "capabilities": [],
-    "interop_plan": "quic-go + aioquic",
-    "components": "quic-go + aioquic",
+    "interop_plan": "独立 aioquic 对端互操作待验",
+    "components": "github.com/quic-go/quic-go v0.67.0",
     "formats_planned": "TOML",
-    "limits": "TLS1.3，数据报另验",
+    "limits": "通用 QUIC 互操作待验。已验证的 NRP 专用可靠双向流见 NRP，控制面使用 TCP。未覆盖 QUIC DATAGRAM 或标准 Hysteria2。",
     "status": "pending",
-    "evidence": [],
+    "evidence": [
+      "internal/app/proxy_forward_quic_test.go",
+      "docs/sprint/transport.md"
+    ],
     "phase": 3
   },
   "WireGuard": {
@@ -247,7 +253,7 @@
     "interop_plan": "WireGuard / wireguard-tools",
     "components": "WireGuard / wireguard-tools",
     "formats_planned": "wg配置",
-    "limits": "需系统隧道权限",
+    "limits": "仅凭配置导出和自定义加密 UDP 实验不能确认 WireGuard v1 互通，两个发起方向与路由均待验",
     "status": "pending",
     "evidence": [],
     "phase": 3
@@ -267,7 +273,7 @@
     "interop_plan": "OpenVPN",
     "components": "OpenVPN",
     "formats_planned": "ovpn",
-    "limits": "驱动与凭据需单列",
+    "limits": "有 2.6 客户端配置导出，独立客户端与服务端、驱动、地址和路由恢复待验",
     "status": "pending",
     "evidence": [],
     "phase": 3
@@ -287,7 +293,7 @@
     "interop_plan": "strongSwan + Windows VPN",
     "components": "strongSwan + Windows VPN",
     "formats_planned": "平台配置",
-    "limits": "需要系统权限",
+    "limits": "现有 ESP 风格封装实验不覆盖 IKEv2 协商、标准 ESP 互通或密钥更新",
     "status": "pending",
     "evidence": [],
     "phase": 3
@@ -324,12 +330,15 @@
     ],
     "transport": "DNS",
     "capabilities": [],
-    "interop_plan": "CoreDNS",
-    "components": "CoreDNS",
+    "interop_plan": "独立 CoreDNS 对端待验",
+    "components": "Go net.Resolver + internal/routing",
     "formats_planned": "TOML",
-    "limits": "禁止跨域泄漏",
+    "limits": "NRP 代理按直连或指定出口解析，核对域名、IP 与端口。受控回环 UDP 已测，不接管系统 DNS。",
     "status": "pending",
-    "evidence": [],
+    "evidence": [
+      "internal/app/routing_dns_test.go",
+      "docs/sprint/routing.md"
+    ],
     "phase": 3
   },
   "DNS": {
@@ -482,19 +491,24 @@
       "windows",
       "linux"
     ],
-    "transport": "TLS1.3/TCP",
+    "transport": "TLS1.3/TCP；可选 QUIC/UDP 可靠业务流",
     "capabilities": [
       "register",
       "lookup",
-      "status"
+      "status",
+      "tcp-connect",
+      "quic-reliable-stream"
     ],
     "interop_plan": "examples/reference/main.go",
-    "components": "examples/reference/main.go",
+    "components": "Go crypto/tls + github.com/quic-go/quic-go v0.67.0",
     "formats_planned": "JSON",
-    "limits": "TLS 1.3 mTLS, directory TTL defaults to 60s. Direct and relay paths tested on loopback.",
+    "limits": "TLS 1.3 双向认证，目录默认 60 秒。控制面用 TCP。授权出口可显式选择 QUIC 可靠流，双方须协商 ALPN norain-tcp-connect/2，失败不降级，关闭 0-RTT。Windows 回环已测 HTTP CONNECT、SOCKS5、反向半关闭和撤权。",
     "status": "native-lab",
     "evidence": [
-      "internal/nrp/service_test.go"
+      "internal/nrp/service_test.go",
+      "internal/app/proxy_forward_quic_test.go",
+      "internal/app/gui_status_paths_test.go",
+      "docs/sprint/proxy.md"
     ],
     "phase": 2
   },

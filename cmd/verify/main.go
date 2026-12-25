@@ -7,8 +7,11 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"debug/elf"
+	"debug/pe"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -18,6 +21,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"norain.local/norain/internal/version"
 )
 
 func must(err error) {
@@ -35,6 +40,7 @@ func runGo(dir string, extraEnv []string, args ...string) []byte {
 		"GOTOOLCHAIN=local",
 		"GOWORK=off",
 		"CGO_ENABLED=0",
+		"NORAIN_C17_TEST_ROLE=",
 	)
 	cmd.Env = append(cmd.Env, extraEnv...)
 	out, err := cmd.CombinedOutput()
@@ -42,6 +48,28 @@ func runGo(dir string, extraEnv []string, args ...string) []byte {
 		must(fmt.Errorf("go %s: %w\n%s", strings.Join(args, " "), err, out))
 	}
 	return out
+}
+
+// The default ./... pattern skips cmd/setup because all files have build tags.
+func runTests(dir string, env []string) ([]byte, map[string]string) {
+	var log bytes.Buffer
+	status := map[string]string{"installer": "not applicable", "windows_settings": "not applicable"}
+	run := func(name string, targets ...string) {
+		args := append([]string{"test", "-count=1", "-mod=vendor", "-trimpath", "-v"}, targets...)
+		fmt.Fprintf(&log, "=== %s: go %s ===\n", name, strings.Join(args, " "))
+		log.Write(runGo(dir, env, args...))
+		status[name] = "passed"
+	}
+	run("default", "./...")
+	if runtime.GOOS == "windows" || runtime.GOOS == "linux" {
+		run("installer", "-tags=norain_setup,norain_fixture", "./cmd/setup")
+	}
+	if runtime.GOOS == "windows" {
+		run("windows_settings", "-tags=norain_settings", "./cmd/setup")
+		// This one case uses net.Pipe and loopback with disposable identities.
+		run("segment_accounting", "-tags=norain_crosshost", "-run=^TestC17SegmentAccounting$", "./internal/app")
+	}
+	return log.Bytes(), status
 }
 
 func fileSHA256(path string) string {
@@ -147,8 +175,36 @@ func auditArchive(path string, isLinux bool) map[string]any {
 	if isLinux {
 		platform, suffix = "linux", ""
 	}
-	for _, name := range []string{"norain", "norain-server", "norains"} {
+	for name := range files {
+		if strings.HasPrefix(name, "dist/") && !strings.HasPrefix(name, "dist/"+platform+"-amd64/") {
+			panic("foreign platform file: " + name)
+		}
+	}
+	count := 0
+	for name := range files {
+		if strings.HasPrefix(name, "dist/") {
+			count++
+		}
+	}
+	if count != len(version.Programs()) {
+		panic("wrong platform binary count")
+	}
+	for _, name := range version.Programs() {
 		bin := "dist/" + platform + "-amd64/" + name + suffix
+		if isLinux {
+			f, err := elf.NewFile(bytes.NewReader(files[bin]))
+			must(err)
+			if f.Machine != elf.EM_X86_64 {
+				panic("not linux amd64: " + bin)
+			}
+		} else {
+			f, err := pe.NewFile(bytes.NewReader(files[bin]))
+			must(err)
+			h, ok := f.OptionalHeader.(*pe.OptionalHeader64)
+			if !ok || f.Machine != pe.IMAGE_FILE_MACHINE_AMD64 || (h.Subsystem == pe.IMAGE_SUBSYSTEM_WINDOWS_GUI) != (name == "norain-desktop") {
+				panic("unexpected Windows target: " + bin)
+			}
+		}
 		if fmt.Sprintf("%x", sha256.Sum256(files[bin])) != fileSHA256(bin) {
 			must(fmt.Errorf("packaged binary differs: %s", bin))
 		}
@@ -179,12 +235,22 @@ func main() {
 			os.Exit(1)
 		}
 	}()
-	must(os.MkdirAll("evidence/phase2", 0755))
+	e2eOnly := flag.Bool("e2e-only", false, "exercise an existing Windows archive or Linux binaries in a temporary lab and print JSON")
+	flag.Parse()
+	if *e2eOnly {
+		report := runPackagedE2E()
+		must(json.NewEncoder(os.Stdout).Encode(report))
+		if report["clean_shutdown"] != true {
+			panic("unclean node shutdown")
+		}
+		return
+	}
+	must(os.MkdirAll("evidence/rc2", 0755))
 
 	// 1. Run all Go unit & integration tests
 	fmt.Println("[1/6] Running go test ./...")
-	testOut := runGo(".", nil, "test", "-count=1", "-mod=vendor", "-trimpath", "-v", "./...")
-	must(os.WriteFile("evidence/phase2/tests.txt", testOut, 0644))
+	testOut, testStatus := runTests(".", nil)
+	must(os.WriteFile("evidence/rc2/tests.txt", testOut, 0644))
 
 	// 2. Run go vet
 	fmt.Println("[2/6] Running go vet ./...")
@@ -200,20 +266,39 @@ func main() {
 	tmpDir, err := os.MkdirTemp("", "norain-verify-*")
 	must(err)
 	defer os.RemoveAll(tmpDir)
-	must(unzip("dist/norain-phase2-source.zip", tmpDir))
+	must(unzip("dist/"+version.Prefix+"source.zip", tmpDir))
 
-	emptyCache := filepath.Join(tmpDir, "empty-cache")
-	runGo(tmpDir, []string{"GOMODCACHE=" + emptyCache}, "test", "-mod=vendor", "-trimpath", "-count=1", "./...")
+	emptyCache, err := os.MkdirTemp(tmpDir, "empty-cache-")
+	must(err)
+	fmt.Println("[4/6] Running go build -mod=vendor ./... with a new empty GOMODCACHE")
+	sourceBuildStart := time.Now()
+	runGo(tmpDir, []string{"GOMODCACHE=" + emptyCache}, "build", "-mod=vendor", "./...")
+	cacheFiles, err := os.ReadDir(emptyCache)
+	must(err)
+	sourceBuild := map[string]any{
+		"command": "go build -mod=vendor ./...", "status": "passed",
+		"source_sha256":               fileSHA256("dist/" + version.Prefix + "source.zip"),
+		"empty_module_cache_at_start": true, "module_cache_entries_after_build": len(cacheFiles),
+		"goproxy": "off", "elapsed_ms": time.Since(sourceBuildStart).Milliseconds(),
+	}
+	sourceTestOut, sourceTestStatus := runTests(tmpDir, []string{"GOMODCACHE=" + emptyCache})
+	must(os.WriteFile("evidence/rc2/source-tests.txt", sourceTestOut, 0644))
 	runGo(tmpDir, []string{"GOMODCACHE=" + emptyCache}, "run", "-mod=vendor", "-trimpath", "./cmd/build")
 	runGo(tmpDir, []string{"GOMODCACHE=" + emptyCache}, "run", "-mod=vendor", "-trimpath", "./cmd/package")
 
-	archivesRaw, err := os.ReadFile("dist/phase2-checksums.txt")
+	archivesRaw, err := os.ReadFile("dist/rc2-checksums.txt")
 	must(err)
 	archiveLines := strings.Split(strings.TrimSpace(string(archivesRaw)), "\n")
 	if len(archiveLines) != 3 {
 		must(errors.New("expected three release archives"))
 	}
-	for _, line := range archiveLines {
+	installerRaw, err := os.ReadFile("dist/installer-checksums.txt")
+	must(err)
+	installerLines := strings.Split(strings.TrimSpace(string(installerRaw)), "\n")
+	if len(installerLines) != 2 {
+		panic("expected two installers")
+	}
+	for _, line := range append(archiveLines, installerLines...) {
 		parts := strings.SplitN(line, "  ", 2)
 		if len(parts) != 2 {
 			must(fmt.Errorf("invalid archive checksum line: %s", line))
@@ -227,8 +312,8 @@ func main() {
 	sumsRaw, err := os.ReadFile("dist/SHA256SUMS")
 	must(err)
 	sumLines := strings.Split(strings.TrimSpace(string(sumsRaw)), "\n")
-	if len(sumLines) != 6 {
-		must(errors.New("expected six binaries"))
+	if len(sumLines) != 2*len(version.Programs()) {
+		must(errors.New("expected eight binaries"))
 	}
 	binaries := []map[string]any{}
 	for _, line := range sumLines {
@@ -243,14 +328,18 @@ func main() {
 		var native any = "unverified"
 		if (runtime.GOOS == "windows" && strings.HasSuffix(rel, ".exe")) ||
 			(runtime.GOOS == "linux" && strings.Contains(rel, "/linux-")) {
-			out, err := exec.Command(rel, "check", "--config", "configs/advanced.toml", "--json").Output()
-			must(err)
-			var parsed map[string]any
-			must(json.Unmarshal(out, &parsed))
-			if parsed["valid"] != true {
-				must(fmt.Errorf("native smoke check failed for %s", rel))
+			if strings.HasPrefix(filepath.Base(rel), "norain-desktop") {
+				native = desktopSmoke(rel)
+			} else {
+				out, err := exec.Command(rel, "check", "--config", "configs/advanced.toml", "--json").Output()
+				must(err)
+				var parsed map[string]any
+				must(json.Unmarshal(out, &parsed))
+				if parsed["valid"] != true {
+					must(fmt.Errorf("native smoke check failed for %s", rel))
+				}
+				native = parsed
 			}
-			native = parsed
 		}
 		binaries = append(binaries, map[string]any{
 			"file":       rel,
@@ -263,17 +352,17 @@ func main() {
 	// 5. Audit packaged Windows & Linux archives
 	fmt.Println("[5/6] Auditing packaged archives...")
 	pkgAudit := map[string]any{
-		"windows": auditArchive("dist/norain-phase2-windows-amd64.zip", false),
-		"linux":   auditArchive("dist/norain-phase2-linux-amd64.tar.gz", true),
+		"windows": auditArchive("dist/"+version.Prefix+"windows-amd64.zip", false),
+		"linux":   auditArchive("dist/"+version.Prefix+"linux-amd64.tar.gz", true),
 	}
 	pkgJSON, _ := json.MarshalIndent(pkgAudit, "", "  ")
-	must(os.WriteFile("evidence/phase2/packages.json", pkgJSON, 0644))
+	must(os.WriteFile("evidence/rc2/packages.json", pkgJSON, 0644))
 
 	// 6. Black-box multi-process E2E verification using compiled native binaries (100% pure Go)
 	fmt.Println("[6/6] Running black-box multi-process E2E check (S1, S2, C1, C2)...")
-	e2e := runBlackBoxE2E()
+	e2e := runPackagedE2E()
 	e2eJSON, _ := json.MarshalIndent(e2e, "", "  ")
-	must(os.WriteFile("evidence/phase2/e2e-go.json", e2eJSON, 0644))
+	must(os.WriteFile("evidence/rc2/e2e-go.json", e2eJSON, 0644))
 	if e2e["clean_shutdown"] != true {
 		must(fmt.Errorf("black-box E2E unclean shutdown: %v", e2e["shutdown_errors"]))
 	}
@@ -281,29 +370,88 @@ func main() {
 	buildReport := map[string]any{
 		"go":                  runtime.Version(),
 		"platform":            runtime.GOOS + "/" + runtime.GOARCH,
+		"tests":               "passed",
+		"source_tests":        "passed",
+		"test_suites":         testStatus,
+		"source_test_suites":  sourceTestStatus,
+		"source_build":        sourceBuild,
 		"vet":                 "passed",
 		"proxy":               "off",
 		"verifier":            "go run ./cmd/verify",
+		"version":             version.Current,
+		"installers":          installerLines,
 		"archives":            archiveLines,
 		"archives_reproduced": true,
 		"binaries":            binaries,
 		"e2e_passed":          true,
 	}
 	buildJSON, _ := json.MarshalIndent(buildReport, "", "  ")
-	must(os.WriteFile("evidence/phase2/build.json", buildJSON, 0644))
+	must(os.WriteFile("evidence/rc2/build.json", buildJSON, 0644))
 	fmt.Println("ALL PURE-GO VERIFICATION CHECKS PASSED!")
 }
 
-func runBlackBoxE2E() map[string]any {
+func desktopSmoke(exe string) map[string]any {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, exe, "--dry-run", "--json").Output()
+	must(err)
+	var parsed map[string]any
+	must(json.Unmarshal(out, &parsed))
+	if parsed["applied"] != false || parsed["network_io"] != false || parsed["open_browser"] != false || parsed["version"] != version.Current || parsed["role"] != "desktop" {
+		panic("unexpected desktop dry-run result")
+	}
+	return parsed
+}
+
+func runPackagedE2E() map[string]any {
+	if runtime.GOOS != "windows" {
+		return runBlackBoxE2E(".")
+	}
+	const archive = "dist/" + version.Prefix + "windows-amd64.zip"
+	auditArchive(archive, false)
+	dir, err := os.MkdirTemp("", "norain-windows-*")
+	must(err)
+	defer func() { must(os.RemoveAll(dir)) }()
+	must(unzip(archive, dir))
+	versions := map[string]string{}
+	for name, role := range map[string]string{"norain": "C", "norain-server": "S", "norains": "S+C", "norain-desktop": "desktop"} {
+		rel := filepath.Join("dist", "windows-amd64", name+".exe")
+		exe := filepath.Join(dir, rel)
+		if fileSHA256(exe) != fileSHA256(rel) {
+			panic("different extracted binary: " + name)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		cmd := exec.CommandContext(ctx, exe, "--version", "--json")
+		cmd.Dir = dir
+		raw, err := cmd.Output()
+		cancel()
+		must(err)
+		var v struct{ OS, Arch, Role, Version string }
+		must(json.Unmarshal(raw, &v))
+		if v.OS != "windows" || v.Arch != "amd64" || v.Role != role || v.Version != version.Current {
+			panic("unexpected packaged version or role: " + name)
+		}
+		if role == "desktop" {
+			desktopSmoke(exe)
+		}
+		versions[name] = v.Version
+	}
+	result := runBlackBoxE2E(dir)
+	result["windows_archive_sha256"] = fileSHA256(archive)
+	result["extracted_versions"] = versions
+	return result
+}
+
+func runBlackBoxE2E(root string) map[string]any {
 	suffix := ""
 	platDir := "linux-amd64"
 	if runtime.GOOS == "windows" {
 		suffix = ".exe"
 		platDir = "windows-amd64"
 	}
-	clientBin, err := filepath.Abs(filepath.Join("dist", platDir, "norain"+suffix))
+	clientBin, err := filepath.Abs(filepath.Join(root, "dist", platDir, "norain"+suffix))
 	must(err)
-	serverBin, err := filepath.Abs(filepath.Join("dist", platDir, "norain-server"+suffix))
+	serverBin, err := filepath.Abs(filepath.Join(root, "dist", platDir, "norain-server"+suffix))
 	must(err)
 
 	tmp, err := os.MkdirTemp("", "norain-e2e-*")
@@ -325,7 +473,7 @@ func runBlackBoxE2E() map[string]any {
 	lab := filepath.Join(tmp, "lab")
 	runJSON(serverBin, "lab", "init", "--home", lab, "--yes")
 	serverHome := filepath.Join(lab, "S1")
-	apply := []string{"config", "apply", "--config", "configs/server.toml", "--op", "server-policy", "--home", serverHome}
+	apply := []string{"config", "apply", "--config", filepath.Join(root, "configs", "server.toml"), "--op", "server-policy", "--home", serverHome}
 	if runJSON(serverBin, append(apply, "--dry-run")...)["applied"] != false {
 		must(errors.New("config preview applied unexpectedly"))
 	}
@@ -414,13 +562,24 @@ func runBlackBoxE2E() map[string]any {
 		}
 	}()
 
+	origin := newProxyOrigin("C1", "S1", "tcp")
+	defer origin.Close()
+	quicOrigin := newProxyOrigin("C2", "S2", "quic")
+	defer quicOrigin.Close()
 	for _, role := range []string{"S1", "S2", "C1", "C2"} {
 		bin := clientBin
 		if strings.HasPrefix(role, "S") {
 			bin = serverBin
 		}
 		home := filepath.Join(lab, role)
-		p := exec.Command(bin, "start", "--home", home, "--json")
+		args := []string{"start", "--home", home, "--json"}
+		if role == "S1" {
+			args = append(args, "--tcp-exit", origin.writePolicy(tmp))
+		} else if role == "S2" {
+			args = append(args, "--tcp-exit", quicOrigin.writePolicy(tmp), "--transport", "quic")
+		}
+		p := exec.Command(bin, args...)
+		p.Stderr = os.Stderr
 		must(p.Start())
 		procs[role] = p
 		rtPath := filepath.Join(home, "runtime.json")
@@ -461,6 +620,9 @@ func runBlackBoxE2E() map[string]any {
 		probes[src+"->"+dst] = reply["tls"]
 	}
 
+	proxy := origin.verify(clientBin, serverBin, lab, runJSON)
+	quicProxy := quicOrigin.verify(clientBin, serverBin, lab, runJSON)
+
 	// Stop S1 -> verify failover to S2!
 	must(stopNode("S1"))
 	runJSON(serverBin, "config", "rollback", "--op", "restore", "--home", serverHome)
@@ -499,6 +661,8 @@ func runBlackBoxE2E() map[string]any {
 		"platform":                   runtime.GOOS + "/" + runtime.GOARCH,
 		"multi_s_failover":           "S1->S2",
 		"probes":                     probes,
+		"nrp_proxy":                  proxy,
+		"quic_proxy":                 quicProxy,
 		"reference_status_verified":  true,
 		"config_replay_and_rollback": true,
 		"receiver_sha256_verified":   true,

@@ -1,1 +1,26 @@
 * text=auto eol=lf
+
+# Keep the verified RC2 input bytes on checkout.
+"/configs/advanced.toml" -text
+"/configs/features.toml" -text
+"/configs/minimal.toml" -text
+"/configs/server.toml" -text
+"/docs/config-schema.json" -text
+"/docs/sprint/dependencies.md" -text
+"/docs/sprint/desktop.md" -text
+"/docs/sprint/dns.md" -text
+"/docs/sprint/hy2.md" -text
+"/docs/sprint/interop.md" -text
+"/docs/sprint/multiprotocol.md" -text
+"/docs/sprint/proxy.md" -text
+"/docs/sprint/rc2-forward.md" -text
+"/docs/sprint/rc2-remote.md" -text
+"/docs/sprint/remote.md" -text
+"/docs/sprint/status.md" -text
+"/docs/sprint/transport.md" -text
+"/docs/sprint/windows-tun.md" -text
+"/examples/plugin.json" -text
+"/internal/app/protocols.json" -text
+"/licenses/vendor-notices.txt" -text
+"/scripts/hy2interop/README.md" -text
+"/scripts/verify.ps1" -text

@@ -59,7 +59,10 @@ const helpZH = version.Product + ` · 跨平台安全网络工具（客户端 / 
   identity show | trust list | trust revoke FP | security status
 
 6. 节点运行、组网、多 S 调度与唯一管理员 R
-  start [--host IP] [--port PORT] | status | stop
+  start [--host IP] [--port PORT] [--tcp-exit FILE] [--udp-exit FILE] [--transport tcp|quic|udp|auto] [--no-relay] | status | stop
+                               服务端可用 JSON 白名单启用 TCP 出口，另需批准客户端的 tcp_connect 请求
+                               --transport udp 与 quic 强制使用 QUIC，控制面仍使用 TCP。应用 UDP 另需 --udp、--udp-exit 及 udp_connect 授权，不回退 TCP
+                               --no-relay 只禁用本服务端的设备间中继，保留目录和获准直连出口
   connect S1@PORT | connect DEV@HOST:PORT
   server list | client list | network peers | network connect TARGET
   admin status | admin claim --token T | admin handover DEVICE [--token T]
@@ -68,6 +71,9 @@ const helpZH = version.Product + ` · 跨平台安全网络工具（客户端 / 
   client TARGET request ACTION [--ttl N] | client requests | client approve|deny|revoke ID
   transfer send TARGET SRC DST_REL [--path auto|direct|relay]
   transfer get  TARGET SRC_REL DST [--path auto|direct|relay]
+  transfer status [--home DIR] [--live] [--dry-run]
+                               默认离线读取持久化快照，--live 只查询本机回环节点，--dry-run 不发起连接
+  transfer pause|resume|cancel|query TASK_ID [--home DIR]
   nas serve --dir SHARE_DIR --listen ADDR --user U --pass P [--tls] [--read-only]
                                把本机目录共享为原生 NAS（WebDAV 磁盘挂载 + 浏览器管理 + Range 流媒体）
   remote check|desktop|shell TARGET [--user U] [--port PORT]
@@ -79,13 +85,29 @@ const helpZH = version.Product + ` · 跨平台安全网络工具（客户端 / 
   protocol list | protocol info NAME | protocol capabilities NAME
   protocol import --format url|mihomo|toml --input FILE|STR
   protocol export --protocol http|https|socks5|tcp --format url|mihomo|toml|standalone --endpoint HOST:PORT [--out PATH]
+  proxy forward --protocol nrp --endpoint DEVICE[,DEVICE] --allow HOST:PORT[,HOST:PORT] [--transport tcp|quic|udp|auto] [--udp] [--config FILE] [--listen 127.0.0.1:PORT] [--home DIR]
   proxy serve --protocol http|https|socks5|tcp --allow HOST:PORT [--listen ADDR] [--udp]
   proxy test  --protocol http|https|socks5|tcp --endpoint HOST:PORT [--target HOST:PORT] [--ca FILE] [--udp]
   proxy status | engines | route explain TARGET [--config FILE]
+  tun run --home DIR --name NAME --endpoint DEVICE --addresses IP/PREFIX,... --mode MODE --allowed-ips CIDR,... [--routes CIDR,...] [--dns IP,...] [--mtu N] [--apply | --dry-run]
+  tun serve --home DIR --name NAME --endpoint DEVICE --addresses IP/PREFIX,... --mode MODE --allowed-ips IP/32,... [--port PORT] [--routes CIDR,...] [--mtu N] [--apply | --dry-run]
+  tun restore --home DIR --name NAME [--apply | --dry-run]
+  [Linux] MODE=lan|split|global  [serve] IPv4 /32, IPv6 /128
+  [Windows] MODE=lan|split  NAME=norain-INSTANCE  --apply requires --dedicated and (run/serve only) --wintun FILE --sha256 HEX
+  tun plan --name NAME (--addresses IP/PREFIX[,IP/PREFIX] | --pool CIDR[,CIDR] --peer NAME) --mode lan|split|global [--routes CIDR,...] [--dns IP,...] [--mtu 1280-9000] [--dry-run]
+  dns lookup --config FILE --name DOMAIN [--network ip|ip4|ip6] | dns decide --config FILE --target HOST:PORT
+  dns update --config FILE --candidate FILE | dns rollback --config FILE
+  dns import --config FILE --dataset geoip:LABEL|geosite:LABEL --source FILE --sha256 HEX
+  hy2 serve|forward --config FILE [--home DIR] [--dry-run]
+  proxy forward --protocol hy2 --endpoint HOST:PORT --pass AUTH [--ca FILE] [--allow HOST:PORT] [--listen 127.0.0.1:PORT]
+    标准 Hysteria 2 通过 QUIC 转发 TCP，旧私有 TCP/TLS 消息头已移除。UDP 请用 hy2 forward。
   netplane inspect | netplane check --cidr CIDR | netplane plan --cidr CIDR [--dns IP]
 
 9. 流量监控、逐流分析、监控器失联阻断与自拉起守护
   monitor status               查看本机代理与 NRP 节点状态
+  monitor overview             回环核对节点状态，查看代理、转发和 TCP / UDP 出口计数
+  --accounting both|client|exit 适用 monitor overview、monitor status、proxy status、proxy forward，默认 both。
+    客户端按本地成功写入、出口按向目标与回程通道成功写入计数，不保证应用收到。撤权立即中断，不扣固定字节。离线状态缺少出口数据时显示 unavailable。
   monitor local                查看本机全部网卡与地址（任意本机流量监控）
   monitor flows                查看服务端逐流流量分析记录（需开启 traffic_analyze）
   block status | block enable | block disable
@@ -152,7 +174,10 @@ Global Flags (supported by all commands):
   identity show | trust list | trust revoke FP | security status
 
 6. Node Runtime, Mesh, Multi-S Scheduling & Unique Admin R
-  start [--host IP] [--port PORT] | status | stop
+  start [--host IP] [--port PORT] [--tcp-exit FILE] [--udp-exit FILE] [--transport tcp|quic|udp|auto] [--no-relay] | status | stop
+                               Server TCP exit requires a JSON allow list and an approved tcp_connect grant
+                               --transport udp or quic forces QUIC. UDP applications also require --udp, --udp-exit and udp_connect. No UDP fallback
+                               --no-relay disables peer relay on this server, retaining directory and authorized TCP exit
   connect S1@PORT | connect DEV@HOST:PORT
   server list | client list | network peers | network connect TARGET
   admin status | admin claim --token T | admin handover DEVICE [--token T]
@@ -161,6 +186,9 @@ Global Flags (supported by all commands):
   client TARGET request ACTION [--ttl N] | client requests | client approve|deny|revoke ID
   transfer send TARGET SRC DST_REL [--path auto|direct|relay]
   transfer get  TARGET SRC_REL DST [--path auto|direct|relay]
+  transfer status [--home DIR] [--live] [--dry-run]
+                               Read the persisted snapshot offline. --live queries only the loopback node. --dry-run never connects.
+  transfer pause|resume|cancel|query TASK_ID [--home DIR]
   nas serve --dir SHARE_DIR --listen ADDR --user U --pass P [--tls] [--read-only]
                                Turn any directory into a native NAS (WebDAV drive mount + Web UI + Range streaming)
   remote check|desktop|shell TARGET [--user U] [--port PORT]
@@ -172,13 +200,29 @@ Global Flags (supported by all commands):
   protocol list | protocol info NAME | protocol capabilities NAME
   protocol import --format url|mihomo|toml --input FILE|STR
   protocol export --protocol http|https|socks5|tcp --format url|mihomo|toml|standalone --endpoint HOST:PORT [--out PATH]
+  proxy forward --protocol nrp --endpoint DEVICE[,DEVICE] --allow HOST:PORT[,HOST:PORT] [--transport tcp|quic|udp|auto] [--udp] [--config FILE] [--listen 127.0.0.1:PORT] [--home DIR]
   proxy serve --protocol http|https|socks5|tcp --allow HOST:PORT [--listen ADDR] [--udp]
   proxy test  --protocol http|https|socks5|tcp --endpoint HOST:PORT [--target HOST:PORT] [--ca FILE] [--udp]
   proxy status | engines | route explain TARGET [--config FILE]
+  tun run --home DIR --name NAME --endpoint DEVICE --addresses IP/PREFIX,... --mode MODE --allowed-ips CIDR,... [--routes CIDR,...] [--dns IP,...] [--mtu N] [--apply | --dry-run]
+  tun serve --home DIR --name NAME --endpoint DEVICE --addresses IP/PREFIX,... --mode MODE --allowed-ips IP/32,... [--port PORT] [--routes CIDR,...] [--mtu N] [--apply | --dry-run]
+  tun restore --home DIR --name NAME [--apply | --dry-run]
+  [Linux] MODE=lan|split|global  [serve] IPv4 /32, IPv6 /128
+  [Windows] MODE=lan|split  NAME=norain-INSTANCE  --apply requires --dedicated and (run/serve only) --wintun FILE --sha256 HEX
+  tun plan --name NAME (--addresses IP/PREFIX[,IP/PREFIX] | --pool CIDR[,CIDR] --peer NAME) --mode lan|split|global [--routes CIDR,...] [--dns IP,...] [--mtu 1280-9000] [--dry-run]
+  dns lookup --config FILE --name DOMAIN [--network ip|ip4|ip6] | dns decide --config FILE --target HOST:PORT
+  dns update --config FILE --candidate FILE | dns rollback --config FILE
+  dns import --config FILE --dataset geoip:LABEL|geosite:LABEL --source FILE --sha256 HEX
+  hy2 serve|forward --config FILE [--home DIR] [--dry-run]
+  proxy forward --protocol hy2 --endpoint HOST:PORT --pass AUTH [--ca FILE] [--allow HOST:PORT] [--listen 127.0.0.1:PORT]
+    Standard Hysteria 2 over QUIC for TCP. Legacy private TCP/TLS framing removed. For UDP use hy2 forward.
   netplane inspect | netplane check --cidr CIDR | netplane plan --cidr CIDR [--dns IP]
 
 9. Traffic Monitor, Per-Flow Analyzer, Monitor-Loss Blocker & Watchdog
   monitor status               Show proxy & NRP node runtime counters
+  monitor overview             Check the loopback node and show proxy, forward and TCP / UDP exit counters
+  --accounting both|client|exit for monitor overview/status and proxy status/forward. Defaults to both.
+    Client and exit count successful local writes to the tunnel, target or return socket, without delivery guarantees. Revocation is immediate. No fixed deductions. Missing counters are unavailable.
   monitor local                Inspect all local host interfaces & addresses
   monitor flows                View per-flow server traffic analysis (requires traffic_analyze module)
   block status | block enable | block disable

@@ -16,11 +16,15 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"norain.local/norain/internal/version"
 )
 
 const (
 	kernelHash = "e0d2b6564c86a6979191387635e362b980ae948046dc0e4c85112064245adea2"
-	archive    = "dist/norain-phase2-linux-amd64.tar.gz"
+	archive    = "dist/" + version.Prefix + "linux-amd64.tar.gz"
+	// Include the offline installer without embedding a release inside tests.
+	testTags = "-tags=norain_setup,norain_fixture"
 )
 
 func linuxGo(args ...string) (string, error) {
@@ -38,7 +42,7 @@ func linuxGo(args ...string) (string, error) {
 
 func discover() (manifest, error) {
 	var plan manifest
-	out, err := linuxGo("list", "-mod=vendor", "-f", "{{if or .TestGoFiles .XTestGoFiles}}{{.Dir}}{{end}}", "./...")
+	out, err := linuxGo("list", "-mod=vendor", testTags, "-f", "{{if or .TestGoFiles .XTestGoFiles}}{{.Dir}}{{end}}", "./...")
 	if err != nil {
 		return plan, err
 	}
@@ -60,15 +64,19 @@ func discover() (manifest, error) {
 		return plan, errors.New("no Linux test packages found")
 	}
 	slices.Sort(plan.Packages)
-	plan.Configs = []string{"minimal", "features", "advanced"}
-	plan.Binaries = []binary{{Name: "norain", Role: "C"}, {Name: "norain-server", Role: "S"}, {Name: "norains", Role: "S+C"}}
+	plan.Configs = []string{"minimal", "features", "advanced", "routing"}
+	plan.Binaries = []binary{{Name: "norain", Role: "C"}, {Name: "norain-server", Role: "S"}, {Name: "norains", Role: "S+C"}, {Name: "norain-desktop", Role: "desktop"}}
 	return plan, nil
 }
 
 func prepare(work string, plan *manifest) error {
-	files, err := releaseFiles(archive, plan)
-	if err != nil {
-		return err
+	var files map[string][]byte
+	if !plan.SetupOnly {
+		var err error
+		files, err = releaseFiles(archive, plan)
+		if err != nil {
+			return err
+		}
 	}
 	if err := os.MkdirAll(work, 0700); err != nil {
 		return err
@@ -88,7 +96,7 @@ func prepare(work string, plan *manifest) error {
 		if err := os.MkdirAll(filepath.Dir(output), 0700); err != nil {
 			return err
 		}
-		if _, err := linuxGo("test", "-mod=vendor", "-trimpath", "-buildvcs=false", "-c", "-o", output, "./"+pkg); err != nil {
+		if _, err := linuxGo("test", "-mod=vendor", testTags, "-trimpath", "-buildvcs=false", "-c", "-o", output, "./"+pkg); err != nil {
 			compileErrors = append(compileErrors, err)
 		}
 	}
@@ -103,7 +111,7 @@ func prepare(work string, plan *manifest) error {
 	if err := errors.Join(writeImage(f, build, *plan, files), f.Close()); err != nil {
 		return err
 	}
-	return os.Rename(tmp, filepath.Join(work, "test.cpio.gz"))
+	return os.Rename(tmp, filepath.Join(work, plan.imageName()))
 }
 
 // Validate the entire event sequence, including one Go PASS between the
@@ -111,6 +119,9 @@ func prepare(work string, plan *manifest) error {
 func verifyLog(plan manifest, log string) (tests []string, checks int, err error) {
 	var want, got []string
 	for _, b := range plan.Binaries {
+		if b.Role == "desktop" {
+			want = append(want, "NORAIN_VM_DESKTOP dry-run applied=false")
+		}
 		want = append(want, "NORAIN_VM_BINARY "+b.Name+" "+b.SHA256)
 		for _, role := range b.roles() {
 			for _, cfg := range plan.Configs {
@@ -118,7 +129,11 @@ func verifyLog(plan manifest, log string) (tests []string, checks int, err error
 			}
 		}
 	}
-	want = append(want, "NORAIN_VM_LAB_OK")
+	if plan.SetupOnly {
+		want = append(want, "NORAIN_VM_SETUP_ONLY")
+	} else {
+		want = append(want, "NORAIN_VM_LAB_OK")
+	}
 	for _, pkg := range plan.Packages {
 		want = append(want, "NORAIN_VM_SUITE "+pkg, "PASS", "NORAIN_VM_SUITE_OK "+pkg)
 	}
@@ -154,17 +169,35 @@ func verifyLog(plan manifest, log string) (tests []string, checks int, err error
 	return tests, checks, errors.Join(problems...)
 }
 
-func guestArgs(work, kernel, image string) []string {
+func guestArgs(work, kernel, image string, full bool) []string {
+	memory := "1024"
+	if full {
+		// The full initramfs and transfer scratch files share one tmpfs.
+		memory = "1536"
+	}
 	return []string{"-L", filepath.Join(work, "qemu", "share"), "-machine", "pc", "-accel", "tcg",
-		"-cpu", "max", "-smp", "2", "-m", "1024", "-nodefaults", "-display", "none",
+		"-cpu", "max", "-smp", "2", "-m", memory, "-nodefaults", "-display", "none",
 		"-serial", "stdio", "-nic", "none", "-no-reboot", "-kernel", kernel, "-initrd", image,
 		"-append", "console=ttyS0 quiet panic=1 norain.guest=phase2 NORAIN_DISPOSABLE=1"}
 }
 
-func verify(work, tools, evidence string, prepareOnly bool) error {
-	plan, err := discover()
-	if err != nil {
-		return err
+func verify(work, tools, evidence string, prepareOnly, setupOnly bool) error {
+	var err error
+	var plan manifest
+	var releaseHash string
+	reportName := "linux-guest"
+	if setupOnly {
+		plan = setupManifest()
+		reportName = "linux-setup"
+	} else {
+		plan, err = discover()
+		if err != nil {
+			return err
+		}
+		releaseHash, err = fileHash(archive)
+		if err != nil {
+			return err
+		}
 	}
 	kernel := filepath.Join(tools, "boot", "vmlinuz-virt")
 	qemu := filepath.Join(tools, "qemu", "qemu-system-x86_64")
@@ -186,14 +219,10 @@ func verify(work, tools, evidence string, prepareOnly bool) error {
 		}
 		version, _, _ = strings.Cut(strings.TrimSpace(string(out)), "\n")
 	}
-	releaseHash, err := fileHash(archive)
-	if err != nil {
-		return err
-	}
 	if err := prepare(work, &plan); err != nil {
 		return err
 	}
-	image := filepath.Join(work, "test.cpio.gz")
+	image := filepath.Join(work, plan.imageName())
 	fmt.Printf("Prepared %s with %d binaries and %d Linux test packages\n", image, len(plan.Binaries), len(plan.Packages))
 	if prepareOnly {
 		return nil
@@ -201,7 +230,7 @@ func verify(work, tools, evidence string, prepareOnly bool) error {
 	if err := os.MkdirAll(evidence, 0755); err != nil {
 		return err
 	}
-	args := guestArgs(tools, kernel, image)
+	args := guestArgs(tools, kernel, image, !setupOnly)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, qemu, args...)
@@ -217,8 +246,11 @@ func verify(work, tools, evidence string, prepareOnly bool) error {
 	}
 	report := map[string]any{
 		"status": "passed", "qemu": version, "command": cmd.Args, "kernel_sha256": kernelHash,
-		"release_sha256": releaseHash, "manifest": plan, "tests": tests, "checks": checks,
+		"manifest": plan, "tests": tests, "checks": checks, "test_tags": testTags,
 		"binaries": binaries, "packages": packages,
+	}
+	if !setupOnly {
+		report["release_sha256"] = releaseHash
 	}
 	if err != nil {
 		report["status"] = "failed"
@@ -228,8 +260,8 @@ func verify(work, tools, evidence string, prepareOnly bool) error {
 	if marshalErr != nil {
 		return errors.Join(err, marshalErr)
 	}
-	err = errors.Join(err, os.WriteFile(filepath.Join(evidence, "linux-guest.txt"), log, 0600),
-		os.WriteFile(filepath.Join(evidence, "linux-guest.json"), raw, 0600))
+	err = errors.Join(err, os.WriteFile(filepath.Join(evidence, reportName+".txt"), log, 0600),
+		os.WriteFile(filepath.Join(evidence, reportName+".json"), raw, 0600))
 	if err == nil {
 		fmt.Printf("Linux guest verified: %d tests, %d configuration checks\n", len(tests), checks)
 	}
@@ -240,10 +272,11 @@ func main() {
 	work := flag.String("work", filepath.FromSlash(".norain/linux-test"), "directory for temporary images")
 	tools := flag.String("tools", "", "directory containing boot/ and qemu/ (defaults to -work)")
 	cross := flag.Bool("cross", false, "run the Windows and Linux client transfer check over virtio serial")
-	evidence := flag.String("evidence", filepath.FromSlash("evidence/phase2"), "directory for guest logs and report")
+	setupOnly := flag.Bool("setup-only", false, "test offline installation without release archives or live nodes")
+	evidence := flag.String("evidence", filepath.FromSlash("evidence/rc2"), "directory for guest logs and report")
 	prepareOnly := flag.Bool("prepare", false, "build the image without QEMU or guest evidence")
 	flag.Parse()
-	if flag.NArg() != 0 || (*cross && *prepareOnly) {
+	if flag.NArg() != 0 || (*cross && (*prepareOnly || *setupOnly)) {
 		flag.Usage()
 		os.Exit(2)
 	}
@@ -254,7 +287,7 @@ func main() {
 	if *cross {
 		err = verifyCross(*work, *tools, *evidence)
 	} else {
-		err = verify(*work, *tools, *evidence, *prepareOnly)
+		err = verify(*work, *tools, *evidence, *prepareOnly, *setupOnly)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

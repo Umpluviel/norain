@@ -8,7 +8,7 @@ import (
 func TestSetUnsetAllFieldsAndSave(t *testing.T) {
 	v := Defaults()
 
-	// Modify all 15 fields atomically in one SetMany call
+	// Modify all fields atomically in one SetMany call.
 	allUpdates := map[string]string{
 		"network.locators":       "s1.example.org,s2.example.org",
 		"network.identity_ref":   "keystore:device-prod",
@@ -25,6 +25,11 @@ func TestSetUnsetAllFieldsAndSave(t *testing.T) {
 		"access.traffic_stats":   "true",
 		"policy.default":         "proxy",
 		"policy.blocked_devices": "C3,C2",
+		"policy.dns":             ". tcp://127.0.0.1:5353",
+		"policy.datasets":        "geoip:lab 127.0.0.0/8,geosite:lab sample.test",
+		"policy.application_pid": "12345",
+		"policy.application":     "testing",
+		"policy.routes":          "10 proxy:S1 sample.test 443,10 proxy:S1 127.0.0.1/32 443",
 	}
 	updated, changed, err := SetMany(v, allUpdates)
 	if err != nil {

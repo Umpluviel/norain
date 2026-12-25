@@ -5,7 +5,9 @@ package netplane
 import (
 	"fmt"
 	"net/netip"
+	"os"
 	"os/exec"
+	"path/filepath"
 
 	"golang.org/x/sys/windows"
 )
@@ -16,8 +18,10 @@ func inspectOS() Capabilities {
 		elevated = tok.IsElevated()
 	}
 	wintunOK := false
-	if dll := windows.NewLazyDLL("wintun.dll"); dll.Load() == nil {
-		wintunOK = true
+	if exe, err := os.Executable(); err == nil {
+		// Discovery must not execute a DLL during a read-only inspection.
+		info, e := os.Lstat(filepath.Join(filepath.Dir(exe), "wintun.dll"))
+		wintunOK = e == nil && info.Mode().IsRegular()
 	}
 	routeTool, _ := exec.LookPath("route.exe")
 	return Capabilities{

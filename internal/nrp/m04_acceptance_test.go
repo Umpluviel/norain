@@ -17,19 +17,50 @@ import (
 
 func waitForTaskStatus(t *testing.T, node *Node, addr Address, taskID string, timeout time.Duration) map[string]any {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
+	start := time.Now()
+	deadline := start.Add(timeout)
+	var calls, failures int
+	var lastErr error
+	var lastStatus string
+	var lastBytes float64
+	var lastProgress time.Duration
 	for time.Now().Before(deadline) {
 		rep, err := Call(node, addr, Object{"action": "transfer_status", "task_id": taskID})
-		if err == nil {
+		calls++
+		if err != nil {
+			failures++
+			lastErr = err
+		} else {
 			tm, _ := rep["task"].(map[string]any)
 			st, _ := tm["status"].(string)
+			lastStatus = st
+			if n, ok := tm["verified_bytes"].(float64); ok && n > lastBytes {
+				lastBytes, lastProgress = n, time.Since(start)
+			}
 			if st == "completed" || st == "cancelled" || st == "failed" || st == "unknown" {
 				return tm
 			}
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	t.Fatalf("timed out waiting for terminal task %s", taskID)
+	task, found, err := transfer.GetTask(node.Home, taskID)
+	if task.Direction == "send" && task.Peer == "C2" {
+		peer := filepath.Join(filepath.Dir(node.Home), "C2")
+		rec, ok, readErr := transfer.GetReceipt(peer, taskID, task.OperationID)
+		var partial, final int64 = -1, -1
+		if info, present := findStagedPartByTarget(t, filepath.Join(peer, "staging", "put"), task.RemoteRel); present {
+			partial = info.Size()
+		}
+		if path, e := transfer.SafePath(filepath.Join(peer, "files"), task.RemoteRel); e == nil {
+			if info, e := os.Stat(path); e == nil {
+				final = info.Size()
+			}
+		}
+		t.Logf("C2 receipt found=%t read=%v status=%q error=%q bytes=%d partial=%d final=%d", ok, readErr, rec.Status, rec.Error, rec.VerifiedBytes, partial, final)
+	}
+	t.Fatalf("timed out waiting for terminal task %s after %s: calls=%d failures=%d lastErr=%v status=%q peakBytes=%.0f at=%s queue found=%t read=%v status=%q error=%q bytes=%d/%d path=%q updated=%s",
+		taskID, time.Since(start), calls, failures, lastErr, lastStatus, lastBytes, lastProgress,
+		found, err, task.Status, task.Error, task.VerifiedBytes, task.TotalBytes, task.Path, task.UpdatedAt)
 	return nil
 }
 

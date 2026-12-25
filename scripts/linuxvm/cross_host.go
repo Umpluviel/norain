@@ -179,7 +179,7 @@ func verifyCross(work, tools, evidence string) (err error) {
 	}
 	defer listener.Close()
 	qemu := filepath.Join(tools, "qemu", "qemu-system-x86_64.exe")
-	args := append(guestArgs(tools, kernel, image), "-device", "virtio-serial-pci,id=cross",
+	args := append(guestArgs(tools, kernel, image, false), "-device", "virtio-serial-pci,id=cross",
 		"-chardev", fmt.Sprintf("socket,id=wire,host=127.0.0.1,port=%d,server=off,nodelay=on", listener.Addr().(*net.TCPAddr).Port),
 		"-device", "virtserialport,bus=cross.0,nr=1,chardev=wire,name=norain.test")
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)

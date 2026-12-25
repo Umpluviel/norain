@@ -1,59 +1,55 @@
 # Norain｜跨平台网络工具
 
-Norain 是用 Go 编写的跨平台网络工具，面向 Windows 和 Linux。当前候选版本为 `1.0.0-rc1`，正式版需另行验收。
+Norain 是用 Go 编写的跨平台网络工具，面向 Windows 和 Linux。当前候选版本为 `1.0.0-rc2`，正式版需另行验收。
 
-## 一键安装
+## 运行本轮源码
 
-[**下载 Windows x64 图形安装器**](https://github.com/Umpluviel/norain/releases/download/1.0.0-rc1/norain-1.0.0-rc1-windows-amd64-setup.exe)　·　[Linux x64 离线安装器](https://github.com/Umpluviel/norain/releases/download/1.0.0-rc1/norain-1.0.0-rc1-linux-amd64.run)　·　[安装器 SHA-256](https://github.com/Umpluviel/norain/releases/download/1.0.0-rc1/SHA256SUMS-installers)　·　[原版便携包](https://github.com/Umpluviel/norain/releases/tag/1.0.0-rc1)
-
-**Windows**　双击安装器，勾选客户端、服务端或双角色程序。首次安装默认勾选三个组件和当前用户 PATH，登录自启默认关闭。安装完成后可点 **启动设置**，也可在新终端输入 `norain-settings`。再次双击同版安装器可更改组件或卸载。
-
-| Windows 登录选项 | 下次登录时的行为 |
-|---|---|
-| 仅勾选登录自启 | 只打开本机 Web 控制台。服务端默认关闭 GUI，建议选客户端或双角色版 |
-| 自动代理 | 在 `127.0.0.1` 开启 HTTP CONNECT 代理，限一个指定目标。系统代理保持原设置 |
-| 自动组网 | 用已有客户端身份启动节点并连接指定的本机或局域网对端 |
-| 静默启动 | 配合代理或组网使用，不弹终端或打开浏览器。可在启动设置查看上次任务结果 |
-
-代理和组网可以同时开启。原有 `gui`、`install`、`autostart` 命令仍然可用，旧命令的自启项单独管理，请避免为同一节点重复开启。
-
-**Linux**　下面一行下载并校验安装器，将三个程序安装到当前用户的 `~/.local/bin`，按需加入 PATH，首次安装不启用自启。也可下载上方的离线安装器，添加执行权限后交互安装。无需 `sudo`。
+在 Windows 或 Linux 的源码根目录使用 Go 1.27.5 和仓库内的 `vendor`。以下命令检查分流样例，随后预览本地代理如何选择 S1 的 QUIC 可靠流。两步均不启动监听或连接出口。
 
 ```sh
-(set -eu; d=$(mktemp -d); f="$d/norain.run"; trap 'rm -f "$f"; rmdir "$d"' EXIT; curl -fsSL 'https://github.com/Umpluviel/norain/releases/download/1.0.0-rc1/norain-1.0.0-rc1-linux-amd64.run' -o "$f"; printf '%s  %s\n' '24dbbbf68fd5b0bf57a49af1aeaec4052f0b999c5b5f420dcae6dbe628aa4a19' "$f" | sha256sum -c -; chmod 700 "$f"; "$f" --yes)
+go run -mod=vendor ./cmd/norain check --config configs/routing.toml --json
+go run -mod=vendor ./cmd/norain proxy forward --protocol nrp --endpoint S1 --transport quic --allow "service.test:8443,127.0.0.1:8080" --config configs/routing.toml --dry-run --json
 ```
 
-两个安装器均封装了原版 `1.0.0-rc1` 归档。程序和安装器已编译，**尚未签名或运行测试**。请核对下载摘要，先在获授权的隔离环境中使用。详见[安装、卸载和离线复建说明](cmd/setup/README.md)。
+第一步应返回 `valid=true`，两步均应返回 `network_io=false`。实际运行需要独立的客户端和服务端身份、目标允许列表及有效授权。按[代理上手指南](docs/sprint/proxy.md)建立回环实验，参阅[DNS 与分流](docs/sprint/routing.md)、[多协议复验](docs/sprint/multiprotocol.md)、[本轮验证](docs/已完成.md#rc2)和[依赖与许可](docs/sprint/dependencies.md)。
+
+选用 [QUIC 可靠流](docs/sprint/proxy.md#q01)时，两端须支持相同的应用协议标识 `norain-tcp-connect/2`。该版本在正常结束时确认末尾数据已写入目标套接字。支持复用和数据报的同版节点还可协商 `norain-exit/3`。控制面仍使用 TCP，QUIC 连接失败不会自动降级。
+
+## 便携包和离线安装
+
+推荐先解压同版平台归档，按[运行指南](scripts/sprint-core.md)检查四个入口。独立桌面程序 `norain-desktop` 随便携包提供。Linux 图形界面需要 Tcl/Tk 8.6 的 wish 及 X11 或 XWayland 会话。
+
+本地构建的安装器仅管理三个命令行组件，Windows 另带登录设置助手。请用 `dist/installer-checksums.txt` 核对文件。安装器未签名，尚未通过真实安装和登录验收。旧版 `1.0.0-rc1` 仍由原安装器维护，新版会阻止覆盖。详见[安装、卸载和离线复建说明](cmd/setup/README.md)。
 
 ## 候选版概览
 
-仓库包含 Go 客户端 `norain`、服务端 `norain-server` 和双角色入口 `norains`。三个入口共用[版本定义](internal/version/version.go)。
+本仓库交付 Go 客户端 `norain`、服务端 `norain-server` 和双角色入口 `norains`。当前是候选版。源码、演示、测试、打包和虚拟机驱动均使用 Go。发布门槛与设备授权要求见下文，已验证范围见[验收报告](docs/已完成.md#acceptance)。
 
-仓库保留示例配置、离线依赖和测试源码，省略设备身份、本机运行记录和发行包。历史验证范围和仍需补齐的证据见[验收报告](docs/验收报告.md)。使用前请先阅读[本次改动与限制](docs/整改复核与修复清单.md)。
-
-|范围|已有实现或验证入口|仍需验证|
+|验证范围|可以复现的内容|仍需验证|
 |---|---|---|
-|构建与包|Windows、Linux amd64 的六个程序，平台包与离线源码包，SHA-256 复建|云端 CI、正式安装升级与回退|
+|构建与包|Windows、Linux amd64 的八个程序，平台包与离线源码包，SHA-256 复建|云端 CI、正式安装升级与回退|
 |访问与控制|临时身份、按项授权和撤销、主节点停止后的多数派操作、失去多数时拒绝写入|真实多机分区、异常重启和外部插件隔离|
 |文件与 NAS|任务独占暂存、续传、回执核对、不覆盖提交、分块校验|跨物理设备、真实断网、磁盘满|
 |协议与诊断|Go 回环协议用例、标准库 HTTP CONNECT 客户端、本地测速算法|完整第三方互通、跨机测速基准和 24 小时稳定性|
 
 ### 在一台电脑上复验
 
-在仓库根目录使用 Go 1.27.5。普通复验使用临时身份与本机回环，会重建 `dist/` 并写入 `evidence/phase2/`。额外的虚拟机检查使用已备好的本地 QEMU 和内核，无需修改宿主机网络。
+源码 ZIP 只包含离线复建所需的输入，历史验证目录和同级平台包请在对应完整交付中查阅。下方 `dist` 链接在本地重新构建后可用。RC2 的主证据与历史记录分开，先阅读[验收索引](docs/sprint/rc2-evidence.md)。
+
+在仓库根目录使用 Go 1.27.5。普通复验使用临时身份与本机回环，会重建 `dist/` 并写入 `evidence/rc2/`。额外的虚拟机检查使用已备好的本地 QEMU 和内核，无需修改宿主机网络。
 
 ```sh
 go run -mod=vendor ./demo
 go run -mod=vendor -trimpath ./cmd/verify
 ```
 
-- [本机调试与大文件测试](docs/本机调试指南.md) · [单机演示](demo/DESIGN.md) · [Linux 来宾机与双系统验证](scripts/linuxvm/README.md) · [NRP 状态查询示例](examples/reference/main.go)
-- [使用说明书](docs/使用说明书.md) · [整改与复核记录](docs/整改复核与修复清单.md) · [验收范围](docs/验收报告.md) · [构建与复验工具](cmd/verify/main.go)
-- [双平台构建工具](cmd/build/main.go)生成六个程序及其摘要。[打包工具](cmd/package/main.go)将 Windows、Linux 和源码归档输出到本地 `dist/`。
-- [五阶段计划、架构和威胁模型](docs/五阶段计划.md) · [离线构建](docs/第一阶段.md) · [回环实验与配置事务](docs/第二阶段.md) · [打包工具](cmd/package/main.go)
-- [Go 客户端](cmd/norain/main.go) · [Go 服务端](cmd/norain-server/main.go) · [控制指令组](internal/app/control_cli.go) · [全量配置修改](internal/config/mutate.go) · [自动 PATH 安装](internal/platform/install.go) · [内嵌 Web GUI](internal/gui/server.go) · [标准协议](internal/proto/) · [控制面](internal/control/) · [文件传输](internal/transfer/) · [远程协助](internal/remote/) · [测速](internal/speedtest/) · [Token 模拟](internal/token/) · [SDK 运行时](internal/sdkrt/) · [SDK 注册示例](examples/sdk_adapter/main.go)
-- [配置示例与服务端事务样例](configs/) · [配置字段](docs/config-schema.json) · [协议矩阵](internal/app/protocols.json) · [调试与测速任务书](docs/调试与测速功能设计.md)
-- [依赖版本](go.mod) · [依赖校验和](go.sum) · [第三方许可](licenses/) · [跨平台 CI](.github/workflows/go.yml)
+- [本机调试与大文件测试](docs/已完成.md#debug) · [单机演示](demo/DESIGN.md) · [Linux 来宾机与双系统验证](scripts/linuxvm/README.md) · [NRP 状态查询示例](examples/reference/main.go)
+- [使用说明书](docs/已完成.md#manual) · [整改与复核记录](docs/未完成.md#fixes) · [证据索引](evidence/README.md) · [构建与复验工具](cmd/verify/main.go)
+- [Windows 发行包](dist/norain-1.0.0-rc2-windows-amd64.zip) · [Linux 发行包](dist/norain-1.0.0-rc2-linux-amd64.tar.gz) · [离线源码包](dist/norain-1.0.0-rc2-source.zip) · [包摘要](dist/rc2-checksums.txt)
+- [五阶段计划、架构和威胁模型](docs/总目标.md#plan) · [离线构建](docs/已完成.md#phase1) · [回环实验与配置事务](docs/已完成.md#phase2) · [打包工具](cmd/package/main.go)
+- [Go 客户端](cmd/norain/main.go) · [Go 服务端](cmd/norain-server/main.go) · [控制指令组](internal/app/control_cli.go) · [全量配置修改](internal/config/mutate.go) · [自动 PATH 安装](internal/platform/install.go) · [当前 Web 控制台](internal/gui/server.go) · [桌面程序](cmd/norain-desktop/main.go) · [标准协议](internal/proto/) · [控制面](internal/control/) · [文件传输](internal/transfer/) · [远程协助](internal/remote/) · [测速](internal/speedtest/) · [Token 模拟](internal/token/) · [SDK 运行时](internal/sdkrt/) · [独立 SDK 示例](examples/sdk_adapter/main.go)
+- [配置示例与服务端事务样例](configs/) · [配置字段](docs/config-schema.json) · [协议矩阵](internal/app/protocols.json) · [调试与测速任务书](docs/总目标.md#speed)
+- [Windows 双端](dist/windows-amd64/) · [Linux 双端](dist/linux-amd64/) · [SHA-256](dist/SHA256SUMS) · [依赖锁](go.sum) · [跨平台 CI](.github/workflows/go.yml)
 
 ## 01　你的任务与边界
 
@@ -209,7 +205,7 @@ traffic_stats = false  # 默认不向管理方上报设备流量统计
 
 1. 交付架构决策、威胁模型、协议矩阵、配置规范与接口草案。建立可复现 Go 构建、依赖锁定、隔离环境和跨平台 CI。Windows、Linux 各构建和启动客户端与服务端。
 2. 实现最小双端链路及 B、C、D 三种互操作路径，打通标准协议、配置事务、诊断和回退。先证明脱离 Norain 后仍能运行。
-3. 完成原生身份、定位、多 S 调度、唯一 R、授权、组网、转发、阻断与故障恢复。补齐协议矩阵及SDK 注册示例。
+3. 完成原生身份、定位、多 S 调度、唯一 R、授权、组网、转发、阻断与故障恢复。补齐协议矩阵及独立 SDK 示例。
 4. 完成远程协助和文件传输，验证复杂网络条件、通道隔离、恢复、撤权和跨平台组合。交付 Token 接口的模拟实现。
 5. 执行获准的正式验收，生成发布物、摘要、文档、证据索引和已知限制。失败项修复后用相同条件复验。不得以调整目标代替修复。
 

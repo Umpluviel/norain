@@ -1,0 +1,179 @@
+// Isolated SagerNet interop peer. All configuration comes from stdin.
+// Only numeric loopback endpoints and test-specific destinations are accepted.
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"time"
+
+	hy "github.com/sagernet/sing-quic/hysteria2"
+	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/logger"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	T "github.com/sagernet/sing/common/tls"
+)
+
+type tlsOptions struct {
+	cfg     *tls.Config
+	timeout time.Duration
+}
+
+func (c *tlsOptions) ServerName() string                  { return c.cfg.ServerName }
+func (c *tlsOptions) SetServerName(v string)              { c.cfg.ServerName = v }
+func (c *tlsOptions) NextProtos() []string                { return c.cfg.NextProtos }
+func (c *tlsOptions) SetNextProtos(v []string)            { c.cfg.NextProtos = v }
+func (c *tlsOptions) HandshakeTimeout() time.Duration     { return c.timeout }
+func (c *tlsOptions) SetHandshakeTimeout(v time.Duration) { c.timeout = v }
+func (c *tlsOptions) STDConfig() (*tls.Config, error)     { return c.cfg, nil }
+func (c *tlsOptions) Clone() T.Config                     { return &tlsOptions{c.cfg.Clone(), c.timeout} }
+func (c *tlsOptions) Client(net.Conn) (T.Conn, error)     { return nil, net.ErrClosed }
+func (c *tlsOptions) Server(net.Conn) (T.Conn, error)     { return nil, net.ErrClosed }
+func (c *tlsOptions) Start() error                        { return nil }
+func (c *tlsOptions) Close() error                        { return nil }
+
+type request struct {
+	Mode, Endpoint, Auth, SNI, TCP, UDP string
+	Cert, Key, Nonce                    []byte
+}
+
+func (r request) NewConnectionEx(_ context.Context, conn net.Conn, _, dst M.Socksaddr, _ N.CloseHandlerFunc) {
+	defer conn.Close()
+	if dst.String() != r.TCP {
+		return
+	}
+	up, e := net.DialTimeout("tcp", r.TCP, 2*time.Second)
+	if e != nil {
+		return
+	}
+	defer up.Close()
+	if N.ReportHandshakeSuccess(conn) != nil {
+		return
+	}
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_ = up.SetDeadline(time.Now().Add(5 * time.Second))
+	go func() { _, _ = io.Copy(up, conn) }()
+	_, _ = io.Copy(conn, up)
+}
+func (r request) NewPacketConnectionEx(_ context.Context, conn N.PacketConn, _, _ M.Socksaddr, _ N.CloseHandlerFunc) {
+	defer conn.Close()
+	for {
+		b := buf.NewPacket()
+		dst, e := conn.ReadPacket(b)
+		if e != nil || dst.String() != r.UDP {
+			b.Release()
+			return
+		}
+		up, e := net.DialTimeout("udp", r.UDP, time.Second)
+		if e != nil {
+			b.Release()
+			return
+		}
+		_ = up.SetDeadline(time.Now().Add(2 * time.Second))
+		_, e = up.Write(b.Bytes())
+		b.Release()
+		if e != nil {
+			up.Close()
+			return
+		}
+		var data [65535]byte
+		n, e := up.Read(data[:])
+		up.Close()
+		if e != nil || conn.WritePacket(buf.As(data[:n]), dst) != nil {
+			return
+		}
+	}
+}
+func fail(code string) { fmt.Println(code); os.Exit(1) }
+func main() {
+	var r request
+	if json.NewDecoder(os.Stdin).Decode(&r) != nil || r.Auth == "" {
+		fail("CONFIG")
+	}
+	for _, s := range []string{r.Endpoint, r.TCP, r.UDP} {
+		addr, err := netip.ParseAddrPort(s)
+		if err != nil || !addr.Addr().IsLoopback() {
+			fail("POLICY")
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	tlsCfg := &tlsOptions{&tls.Config{MinVersion: tls.VersionTLS13, ServerName: r.SNI}, 4 * time.Second}
+	if r.Mode == "serve" {
+		pair, err := tls.X509KeyPair(r.Cert, r.Key)
+		if err != nil {
+			fail("CERT")
+		}
+		tlsCfg.cfg.Certificates = []tls.Certificate{pair}
+		s, err := hy.NewService[string](hy.ServiceOptions{Context: ctx, Logger: logger.NOP(), TLSConfig: tlsCfg, UDPTimeout: 10 * time.Second, Handler: r})
+		if err != nil {
+			fail("SERVER")
+		}
+		s.UpdateUsers([]string{"lab"}, []string{r.Auth})
+		l, err := net.ListenPacket("udp", r.Endpoint)
+		if err != nil {
+			fail("LISTEN")
+		}
+		defer l.Close()
+		if s.Start(l) != nil {
+			fail("START")
+		}
+		defer s.Close()
+		fmt.Println(l.LocalAddr().String())
+		<-ctx.Done()
+		return
+	}
+	tlsCfg.cfg.RootCAs = x509.NewCertPool()
+	if !tlsCfg.cfg.RootCAs.AppendCertsFromPEM(r.Cert) {
+		fail("CA")
+	}
+	if len(r.Nonce) == 0 {
+		fail("NONCE")
+	}
+	c, err := hy.NewClient(hy.ClientOptions{Context: ctx, Logger: logger.NOP(), Dialer: N.SystemDialer, ServerAddress: M.ParseSocksaddr(r.Endpoint), Password: r.Auth, TLSConfig: tlsCfg})
+	if err != nil {
+		fail("CLIENT")
+	}
+	defer c.CloseWithError(net.ErrClosed)
+	reply := make([]byte, len(r.Nonce)+1)
+	if r.Mode == "tcp" {
+		conn, e := c.DialConn(ctx, M.ParseSocksaddr(r.TCP))
+		if e != nil {
+			fail("HANDSHAKE")
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
+		if _, e = conn.Write(r.Nonce); e != nil {
+			fail("TCP_SEND")
+		}
+		if _, e = io.ReadFull(conn, reply[:len(r.Nonce)]); e != nil || !bytes.Equal(reply[:len(r.Nonce)], r.Nonce) {
+			fail("TCP_REPLY")
+		}
+	} else if r.Mode == "udp" {
+		p, e := c.ListenPacket(ctx)
+		if e != nil {
+			fail("HANDSHAKE")
+		}
+		defer p.Close()
+		_ = p.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, e = p.WriteTo(r.Nonce, M.ParseSocksaddr(r.UDP)); e != nil {
+			fail("UDP_SEND")
+		}
+		n, a, e := p.ReadFrom(reply)
+		if e != nil || a.String() != r.UDP || !bytes.Equal(reply[:n], r.Nonce) {
+			fail("UDP_REPLY")
+		}
+	} else {
+		fail("MODE")
+	}
+	fmt.Println("ECHO_OK")
+}

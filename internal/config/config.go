@@ -12,6 +12,9 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"norain.local/norain/internal/dnsroute"
+	"norain.local/norain/internal/routing"
 )
 
 type Field struct {
@@ -40,6 +43,11 @@ var Schema = []Field{
 	{"network.listen_port", int64(0), "integer", "0 或 1024–65535，TCP 端口", "节点回环监听端口，0 为自动分配", "命令行显式端口优先", false},
 	{"network.directory_ttl", int64(60), "integer", "30–3600 秒", "服务端登记有效期", "仅服务端可修改", false},
 	{"policy.blocked_devices", []string{}, "string[]", "1–32 位设备 ID", "拒绝与指定设备建立业务通道", "不能阻断自身或重复列出", false},
+	{"policy.dns", []string{}, "string[]", "最多 64 条后缀与上游地址，每组最多 4 项", "udp、tcp、https、tls、quic 数字地址，可附 TLS 名称", "最长标签后缀匹配，配置后不回退系统 DNS", true},
+	{"policy.datasets", []string{}, "string[]", "最多 256 条 geoip:标签 CIDR 或 geosite:标签 域名", "使用本地提供的规则数据", "标签必须与规则一致", true},
+	{"policy.application_pid", int64(0), "integer", "0 或 Linux 当前用户自有的进程 PID", "启用回环 TCP 连接所有者和可执行文件名核对", "需同时设置 application，0 表示不校验进程", true},
+	{"policy.application", "", "string", "空或 1–32 位配置标识", "按入口配置匹配 app:标识", "不能作为进程身份凭证", true},
+	{"policy.routes", []string{}, "string[]", "最多 256 条，每条为优先级、动作、域名或 IP 网段、端口", "按目标选择 direct、proxy:设备ID 或 block", "显式阻断优先，域名和解析后的地址均须命中同一出口", true},
 }
 
 type Values map[string]any
@@ -132,6 +140,22 @@ func Parse(b []byte) (Values, error) {
 				}
 			case []string:
 				list, ok := x.([]any)
+				if key == "policy.routes" || key == "policy.datasets" || key == "policy.dns" {
+					if !ok || len(list) > 256 {
+						return nil, Invalid{key, "需要不超过 256 条的分流规则数组"}
+					}
+					lines := make([]string, len(list))
+					for i, item := range list {
+						line, ok := item.(string)
+						if !ok {
+							return nil, Invalid{fmt.Sprintf("%s[%d]", key, i), "需要规则字符串"}
+						}
+						lines[i] = line
+					}
+
+					v[key] = lines
+					continue
+				}
 				if !ok || len(list) > 16 {
 					return nil, Invalid{key, "需要不超过 16 个地址的数组"}
 				}
@@ -191,6 +215,15 @@ func Parse(b []byte) (Values, error) {
 	case "deny", "direct":
 	default:
 		return nil, Invalid{"policy.default", "无效流量策略"}
+	}
+	if pid := v["policy.application_pid"].(int64); pid != 0 && (pid < 2 || pid > 4194304 || v["policy.application"] == "") {
+		return nil, Invalid{"policy.application_pid", "需要可执行文件名和有效 PID"}
+	}
+	if _, err := routing.Compile(v["policy.routes"].([]string), v["policy.datasets"].([]string), v["policy.application"].(string)); err != nil {
+		return nil, Invalid{"policy.routes", err.Error()}
+	}
+	if _, err := dnsroute.Parse(v["policy.dns"].([]string)); err != nil {
+		return nil, Invalid{"policy.dns", err.Error()}
 	}
 	return v, nil
 }

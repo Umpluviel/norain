@@ -8,22 +8,35 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"norain.local/norain/internal/routing"
 )
 
 // ForwardOptions configures a local SOCKS5/HTTP auto-detecting proxy listener that
-// forwards all client connections through an encrypted remote Norain/standard server.
+// forwards authorized connections to one upstream or a policy-aware NRP dialer.
 type ForwardOptions struct {
-	Listen         string // local bind e.g. 127.0.0.1:1080
-	RemoteProtocol string // http, https, socks5, trojan, ss, vless, hy2
-	RemoteEndpoint string // remote server host:port
+	VerifyClient   func(net.Conn) bool // Optional local owner check before reading client data.
+	Transport      string              // requested NRP stream transport (tcp, auto, quic or udp)
+	Listen         string              // local bind e.g. 127.0.0.1:1080
+	RemoteProtocol string              // nrp, http, https, socks5, trojan, ss, vless, hy2
+	RemoteEndpoint string              // NRP device ID or upstream host:port
 	Username       string
 	Password       string // or UUID for VLESS, password for Trojan/SS/Hy2
 	CAFile         string
 	ServerName     string
+	Allow          []string
+	DialTarget     func(context.Context, string) (net.Conn, error)
+	DialUDP        func(context.Context, string) (net.Conn, error)
+	UDPMaxPayload  func(context.Context) (int, error)
+	UDPIdle        time.Duration
+	Stats          *ForwardStats
+	Routes         *routing.Policy // Optional immutable NRP routing rules
 }
 
 // forwardShutdownTimeout bounds how long ServeForward waits for active
@@ -32,15 +45,60 @@ var forwardShutdownTimeout = 5 * time.Second
 
 // ServeForward runs a local dual-protocol (SOCKS5 + HTTP CONNECT) forwarder to RemoteEndpoint.
 func ServeForward(ctx context.Context, opt ForwardOptions, ready func(string)) error {
-	if opt.Listen == "" {
-		opt.Listen = "127.0.0.1:1080"
-	}
-	if _, err := NormalizeHostPort(opt.RemoteEndpoint); err != nil {
+	listen, err := ForwardListen(opt.Listen)
+	if err != nil {
 		return err
+	}
+	stats := opt.Stats
+	if stats == nil {
+		stats = new(ForwardStats)
+	}
+	allowed := make(map[string]bool)
+	for _, addr := range opt.Allow {
+		target, err := routing.Normalize(addr)
+		if err != nil || allowed[target] {
+			return errors.New("INVALID_ARGUMENT")
+		}
+		allowed[target] = true
 	}
 	rProto := strings.ToLower(strings.TrimSpace(opt.RemoteProtocol))
 	if rProto == "" {
 		rProto = ProtocolHTTPS
+	}
+	if opt.DialUDP != nil || opt.UDPMaxPayload != nil {
+		if rProto != "nrp" || opt.DialUDP == nil || opt.UDPMaxPayload == nil || opt.Transport == "tcp" || opt.Transport == "" {
+			return errors.New("INVALID_ARGUMENT")
+		}
+		stats.udp.enabled.Store(true)
+	}
+	if rProto == "nrp" {
+		if opt.Transport == "" {
+			opt.Transport = "tcp"
+		}
+		if opt.DialTarget == nil || len(allowed) == 0 || !slices.Contains([]string{"tcp", "quic", "udp", "auto"}, opt.Transport) {
+			return errors.New("INVALID_ARGUMENT")
+		}
+	} else {
+		if !slices.Contains([]string{ProtocolHTTP, ProtocolHTTPS, ProtocolSOCKS5, "trojan", "ss", "vless", "hy2"}, rProto) {
+			return errors.New("UNSUPPORTED")
+		}
+		if _, err := NormalizeHostPort(opt.RemoteEndpoint); err != nil {
+			return err
+		}
+	}
+	var exits map[string]*forwardPath
+	if rProto == "nrp" && strings.Contains(opt.RemoteEndpoint, ",") {
+		if opt.Routes == nil || opt.DialUDP != nil {
+			return errors.New("INVALID_ARGUMENT")
+		}
+		exits = map[string]*forwardPath{}
+		for _, id := range strings.Split(opt.RemoteEndpoint, ",") {
+			if id == "" || len(exits) >= 16 || exits[id] != nil {
+				return errors.New("INVALID_ARGUMENT")
+			}
+			exits[id] = new(forwardPath)
+		}
+		stats.exits.Store(&exits)
 	}
 	var tlsCfg *tls.Config
 	if rProto == ProtocolHTTPS || rProto == "trojan" || rProto == "vless" || rProto == "hy2" {
@@ -55,7 +113,7 @@ func ServeForward(ctx context.Context, opt ForwardOptions, ready func(string)) e
 		}
 	}
 
-	ln, err := net.Listen("tcp4", opt.Listen)
+	ln, err := net.Listen("tcp", listen)
 	if err != nil {
 		return errors.New("LOCAL_CONFLICT")
 	}
@@ -66,6 +124,8 @@ func ServeForward(ctx context.Context, opt ForwardOptions, ready func(string)) e
 
 	dialRemote := func(c context.Context, target string) (net.Conn, error) {
 		switch rProto {
+		case "nrp":
+			return opt.DialTarget(c, target)
 		case ProtocolHTTP, ProtocolHTTPS, ProtocolSOCKS5:
 			return Dial(c, DialOptions{
 				Protocol:  rProto,
@@ -127,6 +187,7 @@ func ServeForward(ctx context.Context, opt ForwardOptions, ready func(string)) e
 	stopCtx, stopCancel := context.WithCancel(ctx)
 	defer stopCancel()
 
+	slots := make(chan struct{}, 128)
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		<-stopCtx.Done()
@@ -138,24 +199,40 @@ func ServeForward(ctx context.Context, opt ForwardOptions, ready func(string)) e
 		if err != nil {
 			break
 		}
+		stats.accepted.Add(1)
 		if !trackConn(raw) {
 			_ = raw.Close()
 			break
 		}
+		select {
+		case slots <- struct{}{}:
+		default:
+			stats.fail("BUSY")
+			untrackConn(raw)
+			_ = raw.Close()
+			continue
+		}
 		wg.Go(func() {
 			defer func() {
+				<-slots
 				untrackConn(raw)
 				_ = raw.Close()
 			}()
 			_ = raw.SetDeadline(time.Now().Add(10 * time.Second))
-			br := bufio.NewReader(raw)
+			if opt.VerifyClient != nil && !opt.VerifyClient(raw) {
+				stats.denied.Add(1)
+				return
+			}
+			limited := &io.LimitedReader{R: raw, N: 32 << 10}
+			br := bufio.NewReader(limited)
 			first, err := br.Peek(1)
 			if err != nil {
 				return
 			}
 			var target string
 			var replyOK []byte
-			if first[0] == 0x05 {
+			socks := first[0] == 0x05
+			if socks {
 				// Local SOCKS5 handshake
 				var hdr [2]byte
 				if _, err := io.ReadFull(br, hdr[:]); err != nil {
@@ -165,15 +242,32 @@ func ServeForward(ctx context.Context, opt ForwardOptions, ready func(string)) e
 				if _, err := io.ReadFull(br, methods); err != nil {
 					return
 				}
+				if !slices.Contains(methods, byte(0)) {
+					_, _ = raw.Write([]byte{5, 255})
+					stats.denied.Add(1)
+					return
+				}
 				if _, err := raw.Write([]byte{5, 0}); err != nil {
 					return
 				}
 				var req [4]byte
-				if _, err := io.ReadFull(br, req[:]); err != nil || req[0] != 5 || req[1] != 1 {
+				if _, err := io.ReadFull(br, req[:]); err != nil || req[0] != 5 || req[2] != 0 {
+					return
+				}
+				if req[1] != 1 && (req[1] != 3 || opt.DialUDP == nil) {
+					_ = writeSOCKS5Reply(raw, 7, nil, 0)
 					return
 				}
 				h, p, err := readSOCKS5Addr(br, req[3])
 				if err != nil {
+					_ = writeSOCKS5Reply(raw, 8, nil, 0)
+					return
+				}
+				if req[1] == 3 {
+					if br.Buffered() != 0 {
+						return
+					}
+					serveForwardUDP(stopCtx, raw, h, p, opt, allowed, &stats.udp)
 					return
 				}
 				target = net.JoinHostPort(h, strconv.Itoa(p))
@@ -181,7 +275,7 @@ func ServeForward(ctx context.Context, opt ForwardOptions, ready func(string)) e
 			} else {
 				// Local HTTP CONNECT handshake
 				req, err := http.ReadRequest(br)
-				if err != nil || req.Method != http.MethodConnect {
+				if err != nil || req.Method != http.MethodConnect || req.RequestURI != req.Host || req.ContentLength != 0 || len(req.TransferEncoding) != 0 {
 					_, _ = io.WriteString(raw, "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")
 					return
 				}
@@ -189,9 +283,53 @@ func ServeForward(ctx context.Context, opt ForwardOptions, ready func(string)) e
 				replyOK = []byte("HTTP/1.1 200 Connection Established\r\n\r\n")
 			}
 
-			up, err := dialRemote(stopCtx, target)
+			limited.N = 1<<63 - 1
+			deny := func() {
+				stats.denied.Add(1)
+				if socks {
+					_ = writeSOCKS5Reply(raw, 2, nil, 0)
+				} else {
+					_, _ = io.WriteString(raw, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+				}
+			}
+			target, err = routing.Normalize(target)
+			if err != nil || len(allowed) > 0 && !allowed[target] {
+				deny()
+				return
+			}
+			path := &stats.upstream
+			if rProto == "nrp" {
+				path = &stats.nrp
+				if opt.Routes != nil {
+					decision, e := opt.Routes.Decide(target)
+					if e != nil || decision.Action == "block" || decision.Action == "proxy" && decision.Exit != opt.RemoteEndpoint && exits[decision.Exit] == nil {
+						deny()
+						return
+					}
+					if decision.Action == "direct" {
+						path = &stats.direct
+					} else if exits != nil {
+						path = exits[decision.Exit]
+						if path == nil {
+							deny()
+							return
+						}
+					}
+				}
+			}
+			dialCtx, cancel := context.WithTimeout(stopCtx, 8*time.Second)
+			up, err := dialRemote(dialCtx, target)
+			cancel()
 			if err != nil {
-				if first[0] != 0x05 {
+				code := forwardError(err)
+				path.lastError.Store(&code)
+				if code == "POLICY_DENIED" {
+					deny()
+					return
+				}
+				path.disconnected.Store(true)
+				stats.fail(code)
+				if !socks {
 					_, _ = io.WriteString(raw, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
 				} else {
 					_, _ = raw.Write([]byte{5, 5, 0, 1, 0, 0, 0, 0, 0, 0})
@@ -202,18 +340,34 @@ func ServeForward(ctx context.Context, opt ForwardOptions, ready func(string)) e
 				_ = up.Close()
 				return
 			}
-			defer func() {
-				untrackConn(up)
-				_ = up.Close()
-			}()
+			defer untrackConn(up)
 			if _, err := raw.Write(replyOK); err != nil {
+				_ = up.Close()
 				return
 			}
 			_ = raw.SetDeadline(time.Time{})
-			var rwg sync.WaitGroup
-			rwg.Go(func() { _, _ = io.Copy(up, br) })
-			_, _ = io.Copy(raw, up)
-			rwg.Wait()
+			if rProto == "nrp" && path != &stats.direct {
+				actual := opt.Transport
+				if reporter, ok := up.(interface{ Transport() string }); ok {
+					actual = reporter.Transport()
+				}
+				if actual == "udp" {
+					actual = "quic"
+				}
+				if actual == "quic" || actual == "tcp" {
+					path.transport.Store(&actual)
+					if opt.Transport == "auto" && actual == "tcp" {
+						stats.fallbacks.Add(1)
+					}
+				}
+			}
+			path.connected.Add(1)
+			path.active.Add(1)
+			defer path.active.Add(-1)
+			if path.disconnected.Swap(false) {
+				path.reconnects.Add(1)
+			}
+			copyForward(stopCtx, raw, br, up, stats, path)
 		})
 	}
 	stopCancel()
@@ -228,6 +382,60 @@ func ServeForward(ctx context.Context, opt ForwardOptions, ready func(string)) e
 	select {
 	case <-done:
 	case <-timer.C:
+		return errors.New("SHUTDOWN_TIMEOUT")
 	}
 	return nil
+}
+
+// A remote FIN ends only the download. The local application can still upload
+// a final message after reading EOF. A stalled half-open upload expires after
+// one idle minute, while cancellation closes both sockets immediately.
+func copyForward(ctx context.Context, raw net.Conn, br *bufio.Reader, up net.Conn, stats *ForwardStats, path *forwardPath) {
+	// QUIC revocation also interrupts blocked local writes and idle uploads.
+	if stream, ok := up.(interface{ ConnectionContext() context.Context }); ok {
+		stop := context.AfterFunc(stream.ConnectionContext(), func() { _ = raw.Close() })
+		defer stop()
+	}
+	var downloadDone atomic.Bool
+	refresh := func() {
+		if downloadDone.Load() {
+			deadline := time.Now().Add(time.Minute)
+			_ = raw.SetReadDeadline(deadline)
+		}
+	}
+	uploadDone := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(payloadWriter{dst: up, count: &path.tx, afterWrite: refresh}, br)
+		half, ok := up.(interface{ CloseWrite() error })
+		if ok && err == nil {
+			err = half.CloseWrite()
+		}
+		if !ok || err != nil {
+			_ = up.Close()
+		}
+		uploadDone <- err
+	}()
+	_, downErr := io.Copy(payloadWriter{dst: raw, count: &path.rx}, up)
+	if downErr == nil {
+		if half, ok := raw.(interface{ CloseWrite() error }); ok {
+			downErr = half.CloseWrite()
+			downloadDone.Store(true)
+			refresh()
+		} else {
+			_ = raw.Close()
+		}
+	}
+	if downErr != nil {
+		_ = raw.Close()
+		_ = up.Close()
+	}
+	upErr := <-uploadDone
+	closeErr := up.Close()
+	failed := func(err error) bool { return err != nil && !errors.Is(err, net.ErrClosed) }
+	if ctx.Err() == nil && (failed(upErr) || failed(downErr) || failed(closeErr)) {
+		code := "CHANNEL_FAILED"
+		path.lastError.Store(&code)
+		path.disconnected.Store(true)
+		stats.fail(code)
+	}
 }

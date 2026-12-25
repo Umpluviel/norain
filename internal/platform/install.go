@@ -1,8 +1,10 @@
 package platform
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -112,25 +114,77 @@ func binaryFilename(name string) string {
 	return name
 }
 
-func copyAtomic(src, dst string) error {
+type binaryChange struct {
+	target, backup, staged string
+	publishedDigest        [sha256.Size]byte
+}
+
+func (c *binaryChange) saveOriginal() error {
+	dir, err := os.MkdirTemp(filepath.Dir(c.target), ".norain-backup-*")
+	if err != nil {
+		return err
+	}
+	backup := filepath.Join(dir, filepath.Base(c.target))
+	if err := os.Rename(c.target, backup); err != nil {
+		_ = os.Remove(dir)
+		return err
+	}
+	c.backup = backup
+	return nil
+}
+
+// Keep both files until the manifest commits. Never restore over a replacement.
+func (c *binaryChange) finish(result *error) {
+	if c.staged != "" {
+		defer os.Remove(c.staged)
+		if *result != nil {
+			staged, err := os.Lstat(c.staged)
+			current, statErr := os.Lstat(c.target)
+			if err == nil && statErr == nil && os.SameFile(staged, current) {
+				// A write through either hard link changes both. File identity
+				// alone cannot tell whether a user edited the new binary.
+				data, readErr := os.ReadFile(c.target)
+				if readErr != nil || sha256.Sum256(data) != c.publishedDigest {
+					*result = errors.Join(*result, fmt.Errorf("无法确认文件未变动，保留 %s", c.target), readErr)
+				} else {
+					*result = errors.Join(*result, os.Remove(c.target))
+				}
+			}
+		}
+	}
+	if c.backup == "" {
+		return
+	}
+	if *result != nil {
+		if err := os.Link(c.backup, c.target); err != nil {
+			*result = errors.Join(*result, fmt.Errorf("无法恢复原程序，备份保留在 %s：%w", c.backup, err))
+			return
+		}
+	}
+	if err := os.Remove(c.backup); err != nil {
+		*result = errors.Join(*result, fmt.Errorf("无法清理备份 %s：%w", c.backup, err))
+		return
+	}
+	_ = os.Remove(filepath.Dir(c.backup))
+}
+
+func (c *binaryChange) publish(src string, replace bool) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(filepath.Dir(dst), ".norain-bin-*")
+	f, err := os.CreateTemp(filepath.Dir(c.target), ".norain-bin-*")
 	if err != nil {
 		return err
 	}
-	tmp := f.Name()
-	defer os.Remove(tmp)
-	if _, err := io.Copy(f, in); err != nil {
+	c.staged = f.Name()
+	digest := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(f, digest), in); err != nil {
 		f.Close()
 		return err
 	}
+	copy(c.publishedDigest[:], digest.Sum(nil))
 	if err := f.Sync(); err != nil {
 		f.Close()
 		return err
@@ -139,9 +193,16 @@ func copyAtomic(src, dst string) error {
 		return err
 	}
 	if runtime.GOOS != "windows" {
-		_ = os.Chmod(tmp, 0755)
+		if err := os.Chmod(c.staged, 0755); err != nil {
+			return err
+		}
 	}
-	return os.Rename(tmp, dst)
+	if replace {
+		if err := c.saveOriginal(); err != nil {
+			return err
+		}
+	}
+	return os.Link(c.staged, c.target)
 }
 
 func manifestPath(dir string) string {
@@ -156,11 +217,47 @@ func loadManifest(dir string) (Manifest, bool, error) {
 		}
 		return Manifest{Dir: dir}, false, err
 	}
-	var m Manifest
+	var m struct {
+		Manifest
+		SetupVersion json.RawMessage `json:"setup_version"`
+	}
 	if err := json.Unmarshal(b, &m); err != nil {
 		return Manifest{Dir: dir}, false, err
 	}
+	if m.SetupVersion != nil {
+		return Manifest{Dir: dir}, true, errors.New("该目录由 Norain 安装器管理，请使用同版本安装器更改组件或卸载")
+	}
+	if m.Dir == "" || normalizeDir(m.Dir) != normalizeDir(dir) {
+		return Manifest{Dir: dir}, true, errors.New("安装清单与目标目录不匹配，请先核对文件归属")
+	}
+	return m.Manifest, true, nil
+}
+
+func checkInstallTarget(dir, bin string) (Manifest, bool, error) {
+	m, _, err := loadManifest(dir)
+	if err != nil {
+		return m, false, err
+	}
+	info, err := os.Lstat(filepath.Join(dir, bin))
+	if os.IsNotExist(err) {
+		return m, false, nil
+	}
+	if err != nil {
+		return m, false, err
+	}
+	if !slices.Contains(m.Binaries, bin) || !info.Mode().IsRegular() {
+		return m, false, fmt.Errorf("保留未登记或非普通文件 %s，请先核对归属或选择其他安装目录", bin)
+	}
 	return m, true, nil
+}
+
+// Share cmd/setup's lock from the final manifest check through all writes.
+func lockInstallDir(dir string) (func(), error) {
+	lock := filepath.Join(dir, ".norain-setup.lock")
+	if err := os.Mkdir(lock, 0700); err != nil {
+		return nil, fmt.Errorf("无法独占安装目录，请关闭其他安装器或设置窗口后重试：%w", err)
+	}
+	return func() { _ = os.Remove(lock) }, nil
 }
 
 func writeManifest(dir string, m Manifest) error {
@@ -169,10 +266,22 @@ func writeManifest(dir string, m Manifest) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(manifestPath(dir), b, 0644)
+	f, err := os.CreateTemp(dir, ".norain-manifest-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), manifestPath(dir))
 }
 
-func Install(opt InstallOptions) (InstallResult, error) {
+func Install(opt InstallOptions) (result InstallResult, resultErr error) {
 	if opt.BinaryName == "" {
 		return InstallResult{}, errors.New("INVALID_ARGUMENT")
 	}
@@ -214,6 +323,34 @@ func Install(opt InstallOptions) (InstallResult, error) {
 	binFile := binaryFilename(opt.BinaryName)
 	targetPath := filepath.Join(absDir, binFile)
 
+	// Reject managed directories before downloading, then recheck under lock.
+	m, replace, err := checkInstallTarget(absDir, binFile)
+	if err != nil {
+		return InstallResult{}, err
+	}
+	if !opt.DryRun {
+		if mode == "online" {
+			dlPath, err := DownloadVerified(opt.DownloadURL, opt.ExpectedSHA256)
+			if err != nil {
+				return InstallResult{}, err
+			}
+			defer os.Remove(dlPath)
+			opt.SourceBinary = dlPath
+		}
+		if err := os.MkdirAll(absDir, 0755); err != nil {
+			return InstallResult{}, err
+		}
+		unlock, err := lockInstallDir(absDir)
+		if err != nil {
+			return InstallResult{}, err
+		}
+		defer unlock()
+		m, replace, err = checkInstallTarget(absDir, binFile)
+		if err != nil {
+			return InstallResult{}, err
+		}
+	}
+
 	curPath, err := store.GetPath()
 	if err != nil {
 		return InstallResult{}, err
@@ -231,11 +368,13 @@ func Install(opt InstallOptions) (InstallResult, error) {
 		TargetPath:   targetPath,
 		PathBackend:  store.Backend(),
 		PathChanged:  needPathAdd,
-		PathContains: true,
+		PathContains: needPathAdd || pathContains(curPath, absDir),
 		Applied:      !opt.DryRun,
 		Note:         "已完成" + mode + "安装并将安装目录加入用户 PATH，新开终端即可直接运行",
 	}
-	if !needPathAdd {
+	if opt.SkipPath {
+		res.Note = "已完成" + mode + "安装，按要求保留用户 PATH"
+	} else if !needPathAdd {
 		res.Note = "已完成" + mode + "安装（安装目录已在用户 PATH 中，无需重复添加）"
 	}
 	if opt.DryRun {
@@ -244,27 +383,16 @@ func Install(opt InstallOptions) (InstallResult, error) {
 		return res, nil
 	}
 
-	if mode == "online" {
-		dlPath, err := DownloadVerified(opt.DownloadURL, opt.ExpectedSHA256)
-		if err != nil {
-			return InstallResult{}, err
-		}
-		defer os.Remove(dlPath)
-		opt.SourceBinary = dlPath
-	}
-
 	// Copy binary (skip copy if source == target)
 	srcAbs, _ := filepath.Abs(opt.SourceBinary)
-	if normalizeDir(srcAbs) != normalizeDir(targetPath) {
-		if err := copyAtomic(opt.SourceBinary, targetPath); err != nil {
+	if !replace || normalizeDir(srcAbs) != normalizeDir(targetPath) {
+		change := binaryChange{target: targetPath}
+		defer change.finish(&resultErr)
+		if err := change.publish(opt.SourceBinary, replace); err != nil {
 			return InstallResult{}, err
 		}
 	}
 
-	m, _, err := loadManifest(absDir)
-	if err != nil {
-		return InstallResult{}, err
-	}
 	m.Dir = absDir
 	m.PathBackend = store.Backend()
 	if !slices.Contains(m.Binaries, binFile) {
@@ -278,12 +406,15 @@ func Install(opt InstallOptions) (InstallResult, error) {
 		m.PathAdded = true
 	}
 	if err := writeManifest(absDir, m); err != nil {
+		if needPathAdd {
+			err = errors.Join(err, store.SetPath(curPath))
+		}
 		return InstallResult{}, err
 	}
 	return res, nil
 }
 
-func Uninstall(opt InstallOptions) (InstallResult, error) {
+func Uninstall(opt InstallOptions) (result InstallResult, resultErr error) {
 	if opt.BinaryName == "" {
 		return InstallResult{}, errors.New("INVALID_ARGUMENT")
 	}
@@ -305,9 +436,25 @@ func Uninstall(opt InstallOptions) (InstallResult, error) {
 
 	binFile := binaryFilename(opt.BinaryName)
 	targetPath := filepath.Join(absDir, binFile)
-	m, manifestExists, err := loadManifest(absDir)
-	if err != nil {
-		return InstallResult{}, err
+	var m Manifest
+	var manifestExists bool
+	missingDir := false
+	if !opt.DryRun {
+		unlock, err := lockInstallDir(absDir)
+		if errors.Is(err, os.ErrNotExist) {
+			// A missing directory is a no-op. Never create it just to uninstall.
+			missingDir = true
+		} else if err != nil {
+			return InstallResult{}, err
+		} else {
+			defer unlock()
+		}
+	}
+	if !missingDir {
+		m, manifestExists, err = loadManifest(absDir)
+		if err != nil {
+			return InstallResult{}, err
+		}
 	}
 
 	curPath, err := store.GetPath()
@@ -344,7 +491,7 @@ func Uninstall(opt InstallOptions) (InstallResult, error) {
 	}
 
 	newPath, wouldRemovePath := removeFromPathString(curPath, absDir)
-	if !m.PathAdded || len(remaining) > 0 || opt.SkipPath {
+	if !owned || !m.PathAdded || len(remaining) > 0 || opt.SkipPath {
 		wouldRemovePath = false
 	}
 
@@ -373,10 +520,20 @@ func Uninstall(opt InstallOptions) (InstallResult, error) {
 		return res, nil
 	}
 
-	if owned {
-		if err := os.Remove(targetPath); err != nil && !os.IsNotExist(err) {
+	if !owned {
+		return res, nil
+	}
+	if info, err := os.Lstat(targetPath); err == nil {
+		if !info.Mode().IsRegular() {
+			return InstallResult{}, fmt.Errorf("保留非普通文件 %s，请先核对文件归属", binFile)
+		}
+		change := binaryChange{target: targetPath}
+		defer change.finish(&resultErr)
+		if err := change.saveOriginal(); err != nil {
 			return InstallResult{}, err
 		}
+	} else if !os.IsNotExist(err) {
+		return InstallResult{}, err
 	}
 	if wouldRemovePath {
 		if err := store.SetPath(newPath); err != nil {
@@ -385,9 +542,12 @@ func Uninstall(opt InstallOptions) (InstallResult, error) {
 	}
 	if len(remaining) == 0 {
 		if err := os.Remove(manifestPath(absDir)); err != nil && !os.IsNotExist(err) {
+			if wouldRemovePath {
+				err = errors.Join(err, store.SetPath(curPath))
+			}
 			return InstallResult{}, err
 		}
-	} else if owned {
+	} else {
 		m.Binaries = remaining
 		if err := writeManifest(absDir, m); err != nil {
 			return InstallResult{}, err

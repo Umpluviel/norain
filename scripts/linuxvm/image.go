@@ -38,6 +38,7 @@ func releaseFiles(archive string, plan *manifest) (map[string][]byte, error) {
 		files["configs/"+cfg+".toml"] = nil
 	}
 	files["configs/server.toml"] = nil
+	files["docs/config-schema.json"] = nil
 	f, err := os.Open(archive)
 	if err != nil {
 		return nil, err
@@ -165,6 +166,8 @@ func writeImage(out io.Writer, build string, plan manifest, files map[string][]b
 	configs := plan.Configs
 	if len(configs) > 0 {
 		configs = append(configs, "server")
+		c.directory("docs")
+		c.entry("docs/config-schema.json", 0100644, 0, 0, files["docs/config-schema.json"])
 	}
 	for _, cfg := range configs {
 		name := "configs/" + cfg + ".toml"

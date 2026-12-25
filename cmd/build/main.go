@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"norain.local/norain/internal/version"
 )
 
 func main() {
@@ -18,12 +20,20 @@ func main() {
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			panic(err)
 		}
-		for _, name := range []string{"norain", "norain-server", "norains"} {
+		for _, name := range version.Programs() {
 			path := filepath.Join(dir, name)
 			if platform == "windows" {
 				path += ".exe"
 			}
-			cmd := exec.Command("go", "build", "-mod=vendor", "-trimpath", "-buildvcs=false", "-o", path, "./cmd/"+name)
+			args := []string{"build", "-mod=vendor", "-trimpath", "-buildvcs=false"}
+			if name == "norain-desktop" {
+				flags := "-s -w"
+				if platform == "windows" {
+					flags += " -H=windowsgui"
+				}
+				args = append(args, "-ldflags", flags)
+			}
+			cmd := exec.Command("go", append(args, "-o", path, "./cmd/"+name)...)
 			cmd.Env = append(os.Environ(), "GOOS="+platform, "GOARCH=amd64", "CGO_ENABLED=0", "GOPROXY=off", "GOTOOLCHAIN=local", "GOWORK=off")
 			cmd.Stdout = os.Stdout
 			cmd.Stderr = os.Stderr

@@ -47,3 +47,5 @@ trust.json
 signal-hooks.json
 netplane-snapshot.json
 install-manifest.json
+
+/cmd/setup/*.exe

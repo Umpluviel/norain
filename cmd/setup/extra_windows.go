@@ -3,13 +3,9 @@
 package main
 
 import (
-	_ "embed"
 	"errors"
 	"slices"
 )
-
-//go:embed settings.bin
-var settingsImage []byte
 
 func addSettings(files map[string][]byte) { files[settingsName] = settingsImage }
 

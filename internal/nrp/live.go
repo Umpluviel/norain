@@ -180,7 +180,9 @@ func (s *Service) bindGrantContext(parent context.Context, grant control.Grant, 
 			if closeOnCancel {
 				_ = conn.Close()
 			} else {
-				_ = conn.SetDeadline(time.Now())
+				// Upload cancellation interrupts incoming chunks. A commit
+				// that already won the grant lock still owes its final reply.
+				_ = conn.SetReadDeadline(time.Now())
 			}
 		})
 	}
@@ -332,6 +334,10 @@ func (s *Service) handleFilePut(conn *tls.Conn, peer string, req Object) {
 		ready["operation_id"] = opID
 	}
 	refreshTransferDeadline(conn)
+	if grantCtx.Err() != nil {
+		replyErr("GRANT_REQUIRED")
+		return
+	}
 	if err := Send(conn, ready); err != nil {
 		_ = recordPutReceipt("failed", 0, "", "CHANNEL_FAILED")
 		return
@@ -339,6 +345,10 @@ func (s *Service) handleFilePut(conn *tls.Conn, peer string, req Object) {
 
 	// Wait for sender's resume negotiation ack.
 	waitForVerification(conn, candOffset)
+	if grantCtx.Err() != nil {
+		replyErr("GRANT_REQUIRED")
+		return
+	}
 	ack, err := Receive(conn)
 	if err != nil {
 		_ = recordPutReceipt("failed", 0, "", "CHANNEL_FAILED")
@@ -407,6 +417,13 @@ func (s *Service) handleFilePut(conn *tls.Conn, peer string, req Object) {
 			}
 		}
 		refreshTransferDeadline(conn)
+		// If a cancellation preceded the deadline refresh, do not block
+		// waiting for a chunk after its read interrupt has been cleared.
+		if grantCtx.Err() != nil {
+			_ = transfer.SyncAndClose(f)
+			replyErr("GRANT_REQUIRED")
+			return
+		}
 		chunk, err := Read(conn, transfer.MaxChunkSize)
 		if err != nil {
 			// Preserve verified partial file on transient network drop for resumable retry.
@@ -464,7 +481,7 @@ func (s *Service) handleFilePut(conn *tls.Conn, peer string, req Object) {
 	gotHash, gotLen, err := transfer.VerifyPartDigest(stageHandle.PartPath, totalSize, wantHash)
 	if err != nil {
 		_ = stageStore.RemoveOwned(stageHandle)
-		replyErr(err.Error())
+		replyErr(transferFileError(err).Error())
 		return
 	}
 	err = transfer.CommitWithFallback(stageHandle.PartPath, finalPath, func(part, dst string) error {
@@ -499,7 +516,7 @@ func (s *Service) handleFilePut(conn *tls.Conn, peer string, req Object) {
 			return
 		}
 		_ = stageStore.RemoveOwned(stageHandle)
-		replyErr(err.Error())
+		replyErr(transferFileError(err).Error())
 		return
 	}
 	_ = stageStore.RemoveOwned(stageHandle)
@@ -568,7 +585,17 @@ func (s *Service) handleFileGet(conn *tls.Conn, peer string, req Object) {
 	reqOffsetF, _ := req["offset"].(float64)
 	reqOffset := int64(reqOffsetF)
 	reqPrefix, _ := req["prefix_sha256"].(string)
-	if reqOffset > 0 && reqOffset <= size && len(reqPrefix) == 64 {
+	// The prefix can survive a change to the rest of the file. If the
+	// requester has a previous version, agree on a restart before sending
+	// any chunks. Older requesters supply only the prefix.
+	sameVersion := true
+	if expected, ok := req["resume_sha256"]; ok && expected != hash {
+		sameVersion = false
+	}
+	if expected, ok := req["resume_size"]; ok && expected != float64(size) {
+		sameVersion = false
+	}
+	if sameVersion && reqOffset > 0 && reqOffset <= size && len(reqPrefix) == 64 {
 		if srcPrefix, srcLen, perr := transfer.PrefixDigest(srcPath, reqOffset); perr == nil && srcLen == reqOffset && srcPrefix == reqPrefix {
 			startOffset = reqOffset
 		}
@@ -684,12 +711,64 @@ func resolveTaskEndpoints(task transfer.TaskState) (peer, remoteRel, localPath s
 	return peer, remoteRel, localPath
 }
 
+// Never put local filesystem paths into a peer's receipt or a task error.
+func transferFileError(err error) error {
+	var pathErr *os.PathError
+	var linkErr *os.LinkError
+	if errors.As(err, &pathErr) || errors.As(err, &linkErr) {
+		return errors.New("IO_FAILED")
+	}
+	return err
+}
+
+// Queue I/O errors may include local paths. Keep transition errors distinct.
+func transferQueueError(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch err.Error() {
+	case "INVALID_STATE", "RESULT_UNKNOWN", "INVALID_ARGUMENT", "TARGET_UNAVAILABLE":
+		return err
+	}
+	return errors.New("PERSIST_FAILED")
+}
+
+func (s *Service) saveTransferTask(task transfer.TaskState) error {
+	return transferQueueError(transfer.UpsertTask(s.node.Home, task))
+}
+
+// Workers register before writing running and unregister after their final
+// write attempt. Hold that membership stable while reading the queue, so an
+// old snapshot cannot be paired with a later worker's exit. Leave checkpoints
+// intact for restart and never infer failure after a possible commit.
+func (s *Service) onlineTasks() ([]transfer.TaskState, error) {
+	s.transferMu.Lock()
+	defer s.transferMu.Unlock()
+	list, err := transfer.ListTasks(s.node.Home)
+	if err != nil {
+		return nil, errors.New("PERSIST_FAILED")
+	}
+	for i := range list {
+		task := &list[i]
+		if s.activeTransfers[task.ID] != nil {
+			continue
+		}
+		switch task.Status {
+		case "running":
+			task.Status, task.Error = "failed", "PERSIST_FAILED"
+		case "committing":
+			task.Status, task.Error = "unknown", "PERSIST_FAILED"
+		}
+	}
+	return list, nil
+}
+
 // Persist before the first action that can make a finished file visible.
 // Keep the in-memory state unchanged when persistence fails before that action.
 func (s *Service) markCommitting(task *transfer.TaskState) error {
 	next := *task
 	next.Status = "committing"
-	if err := transfer.UpsertTask(s.node.Home, next); err != nil {
+	if err := s.saveTransferTask(next); err != nil {
 		return err
 	}
 	*task = next
@@ -719,6 +798,7 @@ func (s *Service) sendUploadDecision(conn *tls.Conn, task *transfer.TaskState, r
 }
 
 func (s *Service) finishTransferFailure(at *activeTransfer, taskState *transfer.TaskState, err error) (Object, error) {
+	err = transferFileError(err)
 	if taskState.Status == "committing" {
 		// A concurrent cancel cannot establish the result once the last frame
 		// may have reached the receiver. Only a definitive error means failure.
@@ -726,7 +806,7 @@ func (s *Service) finishTransferFailure(at *activeTransfer, taskState *transfer.
 		if taskState.Error == "RESULT_UNKNOWN" {
 			taskState.Status = "unknown"
 		}
-		if uerr := transfer.UpsertTask(s.node.Home, *taskState); uerr != nil {
+		if uerr := s.saveTransferTask(*taskState); uerr != nil {
 			return nil, uerr
 		}
 		return nil, err
@@ -735,7 +815,7 @@ func (s *Service) finishTransferFailure(at *activeTransfer, taskState *transfer.
 	if reason == "cancelled" {
 		taskState.Status = "cancelled"
 		taskState.Error = "CANCELLED"
-		if uerr := transfer.UpsertTask(s.node.Home, *taskState); uerr != nil {
+		if uerr := s.saveTransferTask(*taskState); uerr != nil {
 			return nil, uerr
 		}
 		return nil, errors.New("CANCELLED")
@@ -743,7 +823,7 @@ func (s *Service) finishTransferFailure(at *activeTransfer, taskState *transfer.
 	if reason == "paused" || s.serviceContext().Err() != nil {
 		taskState.Status = "paused"
 		taskState.Error = ""
-		if uerr := transfer.UpsertTask(s.node.Home, *taskState); uerr != nil {
+		if uerr := s.saveTransferTask(*taskState); uerr != nil {
 			return nil, uerr
 		}
 		return nil, errors.New("PAUSED")
@@ -752,7 +832,7 @@ func (s *Service) finishTransferFailure(at *activeTransfer, taskState *transfer.
 	if err != nil {
 		taskState.Error = err.Error()
 	}
-	if uerr := transfer.UpsertTask(s.node.Home, *taskState); uerr != nil {
+	if uerr := s.saveTransferTask(*taskState); uerr != nil {
 		return nil, uerr
 	}
 	return nil, err
@@ -792,7 +872,7 @@ func (s *Service) runSendStream(txCtx context.Context, at *activeTransfer, conn 
 			chunks++
 			if sent < size && chunks%16 == 0 {
 				taskState.VerifiedBytes = sent
-				if uerr := transfer.UpsertTask(s.node.Home, *taskState); uerr != nil {
+				if uerr := s.saveTransferTask(*taskState); uerr != nil {
 					return s.finishTransferFailure(at, taskState, uerr)
 				}
 			}
@@ -804,6 +884,8 @@ func (s *Service) runSendStream(txCtx context.Context, at *activeTransfer, conn 
 			taskState.VerifiedBytes = sent
 			if rerr == io.EOF {
 				rerr = errors.New("INTEGRITY_MISMATCH")
+			} else {
+				rerr = errors.New("IO_FAILED")
 			}
 			return s.finishTransferFailure(at, taskState, rerr)
 		}
@@ -821,7 +903,7 @@ func (s *Service) runSendStream(txCtx context.Context, at *activeTransfer, conn 
 		}
 		taskState.OperationID = opID
 		taskState.VerifiedBytes = sent
-		if uerr := transfer.UpsertTask(s.node.Home, *taskState); uerr != nil {
+		if uerr := s.saveTransferTask(*taskState); uerr != nil {
 			return nil, uerr
 		}
 		return nil, errors.New("RESULT_UNKNOWN")
@@ -833,7 +915,7 @@ func (s *Service) runSendStream(txCtx context.Context, at *activeTransfer, conn 
 	taskState.Status = "completed"
 	taskState.VerifiedBytes = size
 	taskState.Error = ""
-	if uerr := transfer.UpsertTask(s.node.Home, *taskState); uerr != nil {
+	if uerr := s.saveTransferTask(*taskState); uerr != nil {
 		return nil, uerr
 	}
 	return Object{
@@ -883,13 +965,13 @@ func (s *Service) runGetStream(txCtx context.Context, at *activeTransfer, conn *
 		if _, err := f.Write(chunk); err != nil {
 			_ = transfer.SyncAndClose(f)
 			taskState.VerifiedBytes = received
-			return s.finishTransferFailure(at, taskState, err)
+			return s.finishTransferFailure(at, taskState, errors.New("IO_FAILED"))
 		}
 		received += int64(len(chunk))
 		chunks++
 		if chunks%16 == 0 {
 			taskState.VerifiedBytes = received
-			if uerr := transfer.UpsertTask(s.node.Home, *taskState); uerr != nil {
+			if uerr := s.saveTransferTask(*taskState); uerr != nil {
 				_ = transfer.SyncAndClose(f)
 				_ = stageStore.UpdateMeta(stageHandle, wantHash, totalSize)
 				return s.finishTransferFailure(at, taskState, uerr)
@@ -903,7 +985,7 @@ func (s *Service) runGetStream(txCtx context.Context, at *activeTransfer, conn *
 	}
 	if err := transfer.SyncAndClose(f); err != nil {
 		taskState.VerifiedBytes = received
-		return s.finishTransferFailure(at, taskState, err)
+		return s.finishTransferFailure(at, taskState, errors.New("IO_FAILED"))
 	}
 	if txCtx.Err() != nil {
 		reason, _ := at.reason.Load().(string)
@@ -943,7 +1025,7 @@ func (s *Service) runGetStream(txCtx context.Context, at *activeTransfer, conn *
 	taskState.Status = "completed"
 	taskState.VerifiedBytes = gotLen
 	taskState.Error = ""
-	if uerr := transfer.UpsertTask(s.node.Home, *taskState); uerr != nil {
+	if uerr := s.saveTransferTask(*taskState); uerr != nil {
 		return nil, uerr
 	}
 	return Object{
@@ -1061,14 +1143,14 @@ func (s *Service) reconcileUnknownTask(task transfer.TaskState) (transfer.TaskSt
 	// the previous worker exited before its final queue write succeeded.
 	if task.Status == "committing" {
 		task.Status, task.Error = "unknown", "RESULT_UNKNOWN"
-		if err := transfer.UpsertTask(s.node.Home, task); err != nil {
+		if err := s.saveTransferTask(task); err != nil {
 			return task, nil, true, err
 		}
 	}
 	if task.Direction == "get" {
 		checked := transfer.CheckDownloadCommit(task)
 		if checked.Status != task.Status {
-			if err := transfer.UpsertTask(s.node.Home, checked); err != nil {
+			if err := s.saveTransferTask(checked); err != nil {
 				return task, nil, true, err
 			}
 		}
@@ -1102,7 +1184,7 @@ func (s *Service) reconcileUnknownTask(task transfer.TaskState) (transfer.TaskSt
 		}
 	}
 	task.Status = status
-	if err := transfer.UpsertTask(s.node.Home, task); err != nil {
+	if err := s.saveTransferTask(task); err != nil {
 		return task, rep, true, err
 	}
 	return task, rep, true, nil
@@ -1113,13 +1195,15 @@ func (s *Service) queryTransferTask(taskID string) (Object, error) {
 	if taskID == "" {
 		return nil, errors.New("INVALID_ARGUMENT")
 	}
-	task, ok, err := transfer.GetTask(s.node.Home, taskID)
+	list, err := s.onlineTasks()
 	if err != nil {
 		return nil, err
 	}
-	if !ok {
+	idx := slices.IndexFunc(list, func(t transfer.TaskState) bool { return t.ID == taskID })
+	if idx < 0 {
 		return nil, errors.New("TARGET_UNAVAILABLE")
 	}
+	task := list[idx]
 	if task.Status != "unknown" && task.Status != "committing" {
 		return Object{"task": task, "reconciled": false}, nil
 	}
@@ -1133,12 +1217,17 @@ func (s *Service) queryTransferTask(taskID string) (Object, error) {
 		s.unregisterActiveTransfer(taskID, at)
 		close(at.done)
 	}()
-	task, ok, err = transfer.GetTask(s.node.Home, taskID)
+	task, ok, err := transfer.GetTask(s.node.Home, taskID)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("PERSIST_FAILED")
 	}
 	if !ok {
 		return nil, errors.New("TARGET_UNAVAILABLE")
+	}
+	// A retry may have started and exited between our snapshot and acquiring
+	// the slot. This query now owns the slot and cannot be a live sender.
+	if task.Status == "running" {
+		task.Status, task.Error = "failed", "PERSIST_FAILED"
 	}
 	if task.Status != "unknown" && task.Status != "committing" {
 		return Object{"task": task, "reconciled": false}, nil
@@ -1167,6 +1256,45 @@ func (s *Service) queryTransferTask(taskID string) (Object, error) {
 	return out, nil
 }
 
+// downloadRequest offers a checkpoint only for its original file version.
+func downloadRequest(network, op, source string, h *transfer.StagingHandle) (Object, int64) {
+	req := Object{
+		"network": network, "version": 1, "operation_id": op, "action": "file_get",
+		"source_rel": source, "offset": int64(0), "prefix_sha256": "",
+	}
+	if !h.Resumed {
+		return req, 0
+	}
+	info, err := os.Lstat(h.PartPath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
+		return req, 0
+	}
+	hash, n, err := transfer.PrefixDigest(h.PartPath, info.Size())
+	if err != nil || n != info.Size() {
+		return req, 0
+	}
+	req["offset"], req["prefix_sha256"] = n, hash
+	if h.Meta.ExpectedDigest != "" {
+		req["resume_sha256"] = strings.ToLower(h.Meta.ExpectedDigest)
+	}
+	if h.Meta.TotalSize >= 0 {
+		req["resume_size"] = h.Meta.TotalSize
+	}
+	return req, n
+}
+
+// An unsuccessful negotiation has no bytes to resume. Only discard the
+// empty placeholder created by this attempt, never an older checkpoint.
+func releaseDownloadStage(store *transfer.StagingStore, h *transfer.StagingHandle) {
+	if !h.Resumed && h.Meta.TotalSize < 0 && h.Meta.ExpectedDigest == "" {
+		if info, err := os.Lstat(h.PartPath); err == nil && info.Mode().IsRegular() && info.Size() == 0 {
+			_ = store.RemoveOwned(h)
+			return
+		}
+	}
+	h.Release()
+}
+
 // resumeTransferTask re-validates preconditions, handshakes with the peer, and spawns
 // a background transfer worker tracked by s.transferWG only after peer confirmation.
 func (s *Service) resumeTransferTask(taskID string) (Object, error) {
@@ -1175,7 +1303,7 @@ func (s *Service) resumeTransferTask(taskID string) (Object, error) {
 	}
 	task, ok, err := transfer.GetTask(s.node.Home, taskID)
 	if err != nil {
-		return nil, err
+		return nil, transferQueueError(err)
 	}
 	if !ok {
 		return nil, errors.New("TARGET_UNAVAILABLE")
@@ -1192,6 +1320,7 @@ func (s *Service) resumeTransferTask(taskID string) (Object, error) {
 	}
 	handedOff := false
 	var lockKey string
+	var stageStore *transfer.StagingStore
 	var stageHandle *transfer.StagingHandle
 	var conn *tls.Conn
 	var stopConn func() bool
@@ -1208,7 +1337,7 @@ func (s *Service) resumeTransferTask(taskID string) (Object, error) {
 				_ = conn.Close()
 			}
 			if stageHandle != nil {
-				stageHandle.Release()
+				releaseDownloadStage(stageStore, stageHandle)
 			}
 			if lockKey != "" {
 				s.releaseTarget(lockKey)
@@ -1221,7 +1350,7 @@ func (s *Service) resumeTransferTask(taskID string) (Object, error) {
 
 	task, ok, err = transfer.GetTask(s.node.Home, taskID)
 	if err != nil {
-		return nil, err
+		return nil, transferQueueError(err)
 	}
 	if !ok {
 		return nil, errors.New("TARGET_UNAVAILABLE")
@@ -1334,7 +1463,7 @@ func (s *Service) resumeTransferTask(taskID string) (Object, error) {
 		task.Peer = peer
 		task.RemoteRel = remoteRel
 		task.LocalPath = localPath
-		if err := transfer.UpsertTask(s.node.Home, task); err != nil {
+		if err := s.saveTransferTask(task); err != nil {
 			return nil, err
 		}
 		if err := s.sendUploadDecision(conn, &task, resumed); err != nil {
@@ -1371,7 +1500,7 @@ func (s *Service) resumeTransferTask(taskID string) (Object, error) {
 		}
 
 		stagingDir := filepath.Join(s.node.Home, "staging", "get")
-		stageStore := transfer.NewStagingStore(stagingDir)
+		stageStore = transfer.NewStagingStore(stagingDir)
 		normTarget := transfer.NormalizeTarget(lockKey)
 		stageSource := peer + ":" + remoteRel
 		stageHandle, err = stageStore.Acquire(transfer.StagingAcquireOptions{
@@ -1384,16 +1513,8 @@ func (s *Service) resumeTransferTask(taskID string) (Object, error) {
 			return nil, err
 		}
 
-		var localOffset int64
-		var localPrefix string
-		if stageHandle.Resumed {
-			if info, err := os.Lstat(stageHandle.PartPath); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
-				if pHash, pLen, perr := transfer.PrefixDigest(stageHandle.PartPath, info.Size()); perr == nil && pLen == info.Size() {
-					localOffset = pLen
-					localPrefix = pHash
-				}
-			}
-		}
+		opID := ID()
+		req, localOffset := downloadRequest(s.node.Network, opID, remoteRel, stageHandle)
 		if txCtx.Err() != nil {
 			return s.finishTransferFailure(at, &task, errors.New("CANCELLED"))
 		}
@@ -1405,16 +1526,6 @@ func (s *Service) resumeTransferTask(taskID string) (Object, error) {
 		}
 		stopConn = context.AfterFunc(txCtx, func() { _ = conn.Close() })
 
-		opID := ID()
-		req := Object{
-			"network":       s.node.Network,
-			"version":       1,
-			"operation_id":  opID,
-			"action":        "file_get",
-			"source_rel":    remoteRel,
-			"offset":        localOffset,
-			"prefix_sha256": localPrefix,
-		}
 		refreshTransferDeadline(conn)
 		if err := Send(conn, req); err != nil {
 			return nil, errors.New("CHANNEL_FAILED")
@@ -1441,7 +1552,7 @@ func (s *Service) resumeTransferTask(taskID string) (Object, error) {
 		}
 		srvOffsetF, _ := meta["offset"].(float64)
 		srvOffset := int64(srvOffsetF)
-		if srvOffset < 0 || srvOffset > totalSize {
+		if srvOffset < 0 || srvOffset > totalSize || (srvOffset != 0 && srvOffset != localOffset) {
 			return nil, errors.New("INCOMPATIBLE")
 		}
 		if err := os.MkdirAll(filepath.Dir(localPath), 0700); err != nil {
@@ -1453,7 +1564,10 @@ func (s *Service) resumeTransferTask(taskID string) (Object, error) {
 				(stageHandle.Meta.TotalSize >= 0 && stageHandle.Meta.TotalSize != totalSize))
 
 		var startOffset int64
-		if !metaConflict && srvOffset > 0 && srvOffset == localOffset {
+		if metaConflict && srvOffset > 0 {
+			return nil, errors.New("INTEGRITY_MISMATCH")
+		}
+		if srvOffset > 0 {
 			f, err = stageHandle.OpenPartForWrite(srvOffset)
 			if err != nil {
 				return nil, err
@@ -1497,7 +1611,7 @@ func (s *Service) resumeTransferTask(taskID string) (Object, error) {
 		task.Peer = peer
 		task.RemoteRel = remoteRel
 		task.LocalPath = localPath
-		if err := transfer.UpsertTask(s.node.Home, task); err != nil {
+		if err := s.saveTransferTask(task); err != nil {
 			_ = transfer.SyncAndClose(f)
 			f = nil
 			return nil, err
@@ -1567,7 +1681,7 @@ func (s *Service) sendFileLive(target, srcPath, targetRel, pathMode, taskID stri
 		Status:       "running",
 		PathMode:     pathMode,
 	}
-	if err := transfer.UpsertTask(s.node.Home, taskState); err != nil {
+	if err := s.saveTransferTask(taskState); err != nil {
 		return nil, err
 	}
 	failTask := func(err error) (Object, error) {
@@ -1583,7 +1697,7 @@ func (s *Service) sendFileLive(target, srcPath, targetRel, pathMode, taskID stri
 	defer stopConn()
 
 	taskState.Path = usedPath
-	if err := transfer.UpsertTask(s.node.Home, taskState); err != nil {
+	if err := s.saveTransferTask(taskState); err != nil {
 		return failTask(err)
 	}
 
@@ -1626,7 +1740,7 @@ func (s *Service) sendFileLive(target, srcPath, targetRel, pathMode, taskID stri
 		}
 	}
 	taskState.VerifiedBytes = startOffset
-	if err := transfer.UpsertTask(s.node.Home, taskState); err != nil {
+	if err := s.saveTransferTask(taskState); err != nil {
 		return failTask(err)
 	}
 
@@ -1695,7 +1809,7 @@ func (s *Service) getFileLive(target, srcRel, dstPath, pathMode, taskID string) 
 		Status:      "running",
 		PathMode:    pathMode,
 	}
-	if err := transfer.UpsertTask(s.node.Home, taskState); err != nil {
+	if err := s.saveTransferTask(taskState); err != nil {
 		return nil, err
 	}
 	failTask := func(err error) (Object, error) {
@@ -1717,20 +1831,11 @@ func (s *Service) getFileLive(target, srcRel, dstPath, pathMode, taskID string) 
 	}
 	defer func() {
 		if stageHandle != nil {
-			stageHandle.Release()
+			releaseDownloadStage(stageStore, stageHandle)
 		}
 	}()
 
-	var localOffset int64
-	var localPrefix string
-	if stageHandle.Resumed {
-		if info, err := os.Lstat(stageHandle.PartPath); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
-			if pHash, pLen, perr := transfer.PrefixDigest(stageHandle.PartPath, info.Size()); perr == nil && pLen == info.Size() {
-				localOffset = pLen
-				localPrefix = pHash
-			}
-		}
-	}
+	req, localOffset := downloadRequest(s.node.Network, opID, srcRel, stageHandle)
 
 	conn, usedPath, relayDev, err := s.dialPeer(target, pathMode)
 	if err != nil {
@@ -1741,19 +1846,10 @@ func (s *Service) getFileLive(target, srcRel, dstPath, pathMode, taskID string) 
 	defer stopConn()
 
 	taskState.Path = usedPath
-	if err := transfer.UpsertTask(s.node.Home, taskState); err != nil {
+	if err := s.saveTransferTask(taskState); err != nil {
 		return failTask(err)
 	}
 
-	req := Object{
-		"network":       s.node.Network,
-		"version":       1,
-		"operation_id":  opID,
-		"action":        "file_get",
-		"source_rel":    srcRel,
-		"offset":        localOffset,
-		"prefix_sha256": localPrefix,
-	}
 	refreshTransferDeadline(conn)
 	if err := Send(conn, req); err != nil {
 		return failTask(errors.New("CHANNEL_FAILED"))
@@ -1777,7 +1873,7 @@ func (s *Service) getFileLive(target, srcRel, dstPath, pathMode, taskID string) 
 	}
 	srvOffsetF, _ := meta["offset"].(float64)
 	srvOffset := int64(srvOffsetF)
-	if srvOffset < 0 || srvOffset > totalSize {
+	if srvOffset < 0 || srvOffset > totalSize || (srvOffset != 0 && srvOffset != localOffset) {
 		return failTask(errors.New("INCOMPATIBLE"))
 	}
 	if err := os.MkdirAll(filepath.Dir(dstPath), 0700); err != nil {
@@ -1790,7 +1886,10 @@ func (s *Service) getFileLive(target, srcRel, dstPath, pathMode, taskID string) 
 
 	var startOffset int64
 	var f *os.File
-	if !metaConflict && srvOffset > 0 && srvOffset == localOffset {
+	if metaConflict && srvOffset > 0 {
+		return failTask(errors.New("INTEGRITY_MISMATCH"))
+	}
+	if srvOffset > 0 {
 		f, err = stageHandle.OpenPartForWrite(srvOffset)
 		if err != nil {
 			return failTask(err)
@@ -1822,7 +1921,7 @@ func (s *Service) getFileLive(target, srcRel, dstPath, pathMode, taskID string) 
 	taskState.TotalBytes = totalSize
 	taskState.ExpectedHash = wantHash
 	taskState.VerifiedBytes = startOffset
-	if err := transfer.UpsertTask(s.node.Home, taskState); err != nil {
+	if err := s.saveTransferTask(taskState); err != nil {
 		_ = transfer.SyncAndClose(f)
 		return failTask(err)
 	}

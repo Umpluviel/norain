@@ -75,7 +75,7 @@ func TestCatalog(t *testing.T) {
 	for _, name := range []string{"HTTP CONNECT", "HTTPS proxy", "SOCKS5", "Hysteria2", "Trojan", "Shadowsocks", "VLESS", "TCP", "UDP", "QUIC", "WireGuard", "OpenVPN", "IKEv2/IPsec", "Mesh", "DNS split", "DNS", "DoH", "DoT", "SSH", "SFTP", "RDP", "HTTPS API", "NRP"} {
 		wantStatus := "pending"
 		switch name {
-		case "NRP", "HTTP CONNECT", "HTTPS proxy", "SOCKS5", "TCP":
+		case "Hysteria2", "NRP", "HTTP CONNECT", "HTTPS proxy", "SOCKS5", "TCP":
 			wantStatus = "native-lab"
 		}
 		if m[name]["status"] != wantStatus {

@@ -17,5 +17,10 @@ jobs:
           cache: false
       - run: go vet -mod=vendor ./...
       - run: go test -mod=vendor -race -count=1 ./...
+      - name: Offline installer lifecycle with isolated settings
+        run: go test -mod=vendor -race -count=1 '-tags=norain_setup,norain_fixture' ./cmd/setup
+      - name: Windows login settings
+        if: runner.os == 'Windows'
+        run: go test -mod=vendor -race -count=1 -tags=norain_settings ./cmd/setup
       - name: Rebuild binaries and packages offline from source archive
         run: go run -mod=vendor -trimpath ./cmd/verify

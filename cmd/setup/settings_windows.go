@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,16 +30,24 @@ func main() {
 }
 
 func installed(dir string) ([]string, error) {
-	var m platform.Manifest
+	var m struct {
+		platform.Manifest
+		SetupVersion string `json:"setup_version"`
+	}
 	if err := loginJSON(filepath.Join(dir, "install-manifest.json"), &m); err != nil {
 		return nil, err
 	}
-	if m.Dir != dir || len(m.Binaries) == 0 {
-		return nil, errors.New("请先用安装器安装 Norain")
+	// A standalone CLI install shares the directory but does not own settings.
+	if m.SetupVersion != version.Current || m.Dir != dir || len(m.Binaries) == 0 {
+		return nil, errors.New("请先用同版本安装器安装 Norain")
 	}
-	for _, b := range m.Binaries {
-		if !slices.Contains(consolePrograms, b) {
-			return nil, errors.New("安装记录包含未知程序")
+	for i, b := range m.Binaries {
+		if !slices.Contains(consolePrograms, b) || slices.Contains(m.Binaries[:i], b) {
+			return nil, errors.New("安装记录包含未知或重复的程序")
+		}
+		info, err := os.Lstat(filepath.Join(dir, b))
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+			return nil, fmt.Errorf("组件 %s 缺失或无效，请用同版本安装器修复", b)
 		}
 	}
 	return m.Binaries, nil
@@ -134,6 +143,10 @@ func writeJSON(path string, value any) error {
 	if err != nil {
 		return err
 	}
+	return writeSettingsData(path, data)
+}
+
+func writeSettingsData(path string, data []byte) error {
 	if len(data) > 64<<10 {
 		return errors.New("设置过长")
 	}
@@ -162,7 +175,87 @@ func writeJSON(path string, value any) error {
 	return os.Rename(f.Name(), path)
 }
 
+// Keep the old file intact until the login item is committed. Publish and
+// restore only to vacant paths so a concurrent replacement is never overwritten.
+func commitLoginPlan(path string, plan loginPlan, commit func() error) error {
+	data, err := json.MarshalIndent(plan, "", "  ")
+	if err != nil {
+		return err
+	}
+	stage, err := os.MkdirTemp(filepath.Dir(path), ".login-plan-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(stage)
+	next, old := filepath.Join(stage, "new"), filepath.Join(stage, "old")
+	if err := writeSettingsData(next, data); err != nil {
+		return err
+	}
+	defer os.Remove(next)
+	info, err := os.Lstat(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if info != nil {
+		if !info.Mode().IsRegular() {
+			return errors.New("不覆盖链接或特殊文件")
+		}
+		if err := os.Rename(path, old); err != nil {
+			return err
+		}
+	}
+	restore := func(cause error) error {
+		if info != nil {
+			if err := os.Link(old, path); err != nil {
+				return errors.Join(cause, fmt.Errorf("旧计划保留在 %s：%w", old, err))
+			}
+			return errors.Join(cause, os.Remove(old))
+		}
+		return cause
+	}
+	if err := os.Link(next, path); err != nil {
+		return restore(err)
+	}
+	if err := commit(); err != nil {
+		conflict := func() error {
+			if info != nil {
+				return errors.Join(err, fmt.Errorf("已保留外部变动，旧计划位于 %s", old))
+			}
+			return errors.Join(err, errors.New("已保留外部变动"))
+		}
+		a, e1 := os.Lstat(next)
+		before, statErr := os.Lstat(path)
+		if e1 != nil || statErr != nil || !os.SameFile(a, before) {
+			return conflict()
+		}
+		// Check the file we actually moved, including edits through the hard link.
+		current := filepath.Join(stage, "current")
+		if moveErr := os.Rename(path, current); moveErr != nil {
+			return errors.Join(err, fmt.Errorf("计划已移除或无法回退，请检查 %s：%w", stage, moveErr))
+		}
+		b, e2 := os.Lstat(current)
+		if e2 == nil && os.SameFile(a, b) && b.Size() == int64(len(data)) {
+			if got, e := os.ReadFile(current); e == nil && bytes.Equal(got, data) {
+				return restore(errors.Join(err, os.Remove(current)))
+			}
+		}
+		if e := os.Link(current, path); e != nil {
+			return errors.Join(err, fmt.Errorf("外部变动保留在 %s：%w", current, e))
+		}
+		return errors.Join(conflict(), os.Remove(current))
+	}
+	if info != nil {
+		return os.Remove(old)
+	}
+	return nil
+}
+
 func saveStartup(dir, expected string, enabled bool, p loginPlan) (string, error) {
+	if enabled {
+		if _, err := consoleCommand(dir, settingsName); err != nil {
+			return expected, err
+		}
+	}
 	lock := filepath.Join(dir, ".norain-setup.lock")
 	if err := os.Mkdir(lock, 0700); err != nil {
 		return expected, errors.New("安装目录正在使用，请稍后再保存")
@@ -188,13 +281,15 @@ func saveStartup(dir, expected string, enabled bool, p loginPlan) (string, error
 	if err := validateLogin(p); err != nil {
 		return expected, err
 	}
-	if err := writeJSON(loginFile(dir), p); err != nil {
+	if now == settingsName {
+		return settingsName, writeJSON(loginFile(dir), p)
+	}
+	if err := commitLoginPlan(loginFile(dir), p, func() error {
+		return updateStartup(dir, settingsName)
+	}); err != nil {
 		return expected, err
 	}
-	if now == settingsName {
-		return settingsName, nil
-	}
-	return settingsName, updateStartup(dir, settingsName)
+	return settingsName, nil
 }
 
 func settingsWindow(dir string, bins []string, current string, p loginPlan, warning string) error {

@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"norain.local/norain/internal/statefile"
 )
 
 var ValidActions = []string{
@@ -27,6 +29,7 @@ var ValidActions = []string{
 	"file_read",
 	"file_write",
 	"speedtest",
+	"tcp_connect", "udp_connect", "ip_tunnel",
 }
 
 // ActionPrivilege returns the privilege class for an action ("view", "read", or "control").
@@ -37,7 +40,7 @@ func ActionPrivilege(action string) string {
 		return "view"
 	case "traffic_stats", "server_resources", "file_read", "speedtest":
 		return "read"
-	case "desktop_control", "terminal", "proxy_manage", "file_write":
+	case "desktop_control", "terminal", "proxy_manage", "file_write", "tcp_connect", "udp_connect", "ip_tunnel":
 		return "control"
 	default:
 		return ""
@@ -84,6 +87,9 @@ func ActionRolesAllowed(actor, actorRole, target, targetRole, action string) boo
 	}
 	if targetRole == "" {
 		targetRole = InferRole(target)
+	}
+	if action == "tcp_connect" || action == "udp_connect" || action == "ip_tunnel" {
+		return strings.EqualFold(actorRole, "client") && strings.EqualFold(targetRole, "server")
 	}
 	if strings.EqualFold(actorRole, "server") && strings.EqualFold(targetRole, "client") {
 		switch action {
@@ -504,7 +510,7 @@ func (s *Store) saveLocked() error {
 		s.persistErrCount++
 		return err
 	}
-	if err := os.Rename(tmpName, s.path); err != nil {
+	if err := statefile.Replace(tmpName, s.path); err != nil {
 		_ = os.Remove(tmpName)
 		s.lastPersistErr = err
 		s.persistErrCount++

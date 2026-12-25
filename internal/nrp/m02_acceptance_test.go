@@ -79,6 +79,38 @@ func TestM02CheckToSubscribeWindowAbortsSession(t *testing.T) {
 		return svc, cg, snap
 	}
 
+	t.Run("upload-cancellation-interrupts-only-input", func(t *testing.T) {
+		svc, g, snap := newSvc(t)
+		server, client := net.Pipe()
+		defer server.Close()
+		defer client.Close()
+		deadline := time.Now().Add(3 * time.Second)
+		_ = server.SetDeadline(deadline)
+		_ = client.SetDeadline(deadline)
+		_, cleanup, err := svc.bindGrantContext(context.Background(), g, snap, "C1", "file_write", server, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+		if _, err := svc.store.Revoke(g.ID, "C2", "end-upload", "op-rev"); err != nil {
+			t.Fatal(err)
+		}
+		var b [1]byte
+		if _, err := server.Read(b[:]); !errors.Is(err, os.ErrDeadlineExceeded) || !time.Now().Before(deadline) {
+			t.Fatalf("upload read was not interrupted by revocation: %v", err)
+		}
+		written := make(chan error, 1)
+		go func() {
+			err := Send(server, Object{"error": "GRANT_REQUIRED"})
+			written <- err
+			_ = server.Close()
+		}()
+		reply, readErr := Receive(client)
+		if err := <-written; err != nil || readErr != nil || reply["error"] != "GRANT_REQUIRED" {
+			t.Fatalf("terminal reply lost: write=%v read=%v reply=%v", err, readErr, reply)
+		}
+	})
+
 	t.Run("revoked-before-bind", func(t *testing.T) {
 		svc, g, snap := newSvc(t)
 		if _, err := svc.store.Revoke(g.ID, "C2", "window-revoke", "op-rev"); err != nil {

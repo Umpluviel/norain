@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
@@ -117,9 +118,12 @@ func validateLogin(p loginPlan) error {
 	}
 	modules := map[string]bool{"gui": p.Binary != "norain-server.exe", "proxy": true, "mesh": true}
 	if home != "" {
-		if err := loginJSON(filepath.Join(home, "modules.json"), &modules); err != nil && !os.IsNotExist(err) {
+		// Match loadModuleStates: only saved keys override the role defaults.
+		var saved map[string]bool
+		if err := loginJSON(filepath.Join(home, "modules.json"), &saved); err != nil && !os.IsNotExist(err) {
 			return errors.New("无法读取 Home 中的模块配置")
 		}
+		maps.Copy(modules, saved)
 	}
 	if !p.Quiet && !modules["gui"] {
 		return errors.New("GUI 模块未启用（服务端默认关闭）。请选择已启用 GUI 的 Home，或对代理勾选静默登录")

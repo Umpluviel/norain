@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"norain.local/norain/internal/version"
 )
 
 func must(err error) {
@@ -41,9 +43,16 @@ func checkBinary(b binary, configs []string) {
 	data, err := os.ReadFile(name)
 	must(err)
 	hash := fmt.Sprintf("%x", sha256.Sum256(data))
-	version := run(name, "--version", "--json")
-	if hash != b.SHA256 || version["os"] != "linux" || version["arch"] != "amd64" || version["role"] != b.Role || version["version"] == nil {
+	info := run(name, "--version", "--json")
+	if hash != b.SHA256 || info["os"] != "linux" || info["arch"] != "amd64" || info["role"] != b.Role || info["version"] != version.Current {
 		panic("invalid release binary " + name)
+	}
+	if b.Role == "desktop" {
+		v := run(name, "--dry-run", "--json")
+		if v["applied"] != false || v["network_io"] != false || v["open_browser"] != false || v["version"] != version.Current || v["role"] != "desktop" {
+			panic("desktop dry run must report applied=false")
+		}
+		fmt.Println("NORAIN_VM_DESKTOP dry-run applied=false")
 	}
 	fmt.Println("NORAIN_VM_BINARY", b.Name, hash)
 	for _, role := range b.roles() {
@@ -63,6 +72,13 @@ func checkBinary(b binary, configs []string) {
 
 // Only the separately tagged cross-platform guest populates this hook.
 var crossTest func(manifest) error
+
+func reportCapacity(stage string) {
+	var fs syscall.Statfs_t
+	must(syscall.Statfs("/tmp", &fs))
+	fmt.Printf("GUEST storage stage=%s path=/tmp block_size=%d total_bytes=%d available_bytes=%d\n",
+		stage, fs.Bsize, fs.Blocks*uint64(fs.Bsize), fs.Bavail*uint64(fs.Bsize))
+}
 
 func main() {
 	if os.Getpid() != 1 || os.Getenv("NORAIN_DISPOSABLE") != "1" {
@@ -103,16 +119,27 @@ func main() {
 		fmt.Println("NORAIN_VM_CROSS_PASS")
 		return
 	}
-	if len(plan.Binaries) == 0 || len(plan.Packages) == 0 || len(plan.Configs) == 0 {
-		panic("incomplete guest manifest")
+	if plan.SetupOnly {
+		if !slices.Equal(plan.Packages, setupManifest().Packages) || len(plan.Binaries)+len(plan.Configs) != 0 {
+			panic("invalid installer test manifest")
+		}
+		fmt.Println("NORAIN_VM_SETUP_ONLY")
+	} else {
+		if len(plan.Binaries) == 0 || len(plan.Packages) == 0 || len(plan.Configs) == 0 {
+			panic("incomplete guest manifest")
+		}
+		reportCapacity("startup")
+		for _, b := range plan.Binaries {
+			checkBinary(b, plan.Configs)
+		}
+		checkLab()
+		fmt.Println("NORAIN_VM_LAB_OK")
 	}
-	for _, b := range plan.Binaries {
-		checkBinary(b, plan.Configs)
-	}
-	checkLab()
-	fmt.Println("NORAIN_VM_LAB_OK")
 	failed := false
 	for _, pkg := range plan.Packages {
+		if pkg == "internal/nrp" {
+			reportCapacity("before_nrp")
+		}
 		fmt.Println("NORAIN_VM_SUITE", pkg)
 		cmd := exec.Command("/"+suiteFile(pkg), "-test.v", "-test.timeout=5m")
 		cmd.Dir = path.Join("/", pkg)

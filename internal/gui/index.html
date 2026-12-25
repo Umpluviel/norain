@@ -39,6 +39,16 @@ th{color:var(--muted);font-weight:600}
 .pill.fail{background:rgba(255,92,119,.2);color:var(--err)}
 .pill.skip,.pill.pending{background:rgba(241,196,15,.18);color:var(--warn)}
 .muted{color:var(--muted);font-size:12px}
+.live-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(206px,1fr));gap:12px}
+.live-grid article{background:#0b1124;border:1px solid var(--border);border-radius:10px;padding:14px}
+.live-grid h4{color:#bcd0ff;margin:0 0 8px;font-size:13px}
+.live-grid strong{display:block;font-size:21px;margin-bottom:10px}
+.live-grid [data-state="running"]{color:var(--ok)}
+.live-grid [data-state="unknown"]{color:var(--muted)}
+.live-grid dl{margin:0;font-size:13px;display:grid;grid-template-columns:auto 1fr;gap:6px}
+.live-grid dt{color:var(--muted)}
+.live-grid dd{margin:0;text-align:right;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+@media(max-width:780px){header{align-items:flex-start;flex-direction:column;gap:12px}.layout{grid-template-columns:100%}nav{flex-direction:row;overflow:auto}nav button{white-space:nowrap}main{padding:12px}.grid,.live-grid{grid-template-columns:1fr}.card,.live-grid article{min-width:0}}
 </style>
 </head>
 <body>
@@ -66,10 +76,40 @@ th{color:var(--muted);font-weight:600}
   </nav>
   <main>
     <section id="tab-overview" class="tab active">
+      <div class="card">
+        <h3>本机运行状态 <span class="pill pending" id="sseBadge" role="status">等待数据</span></h3>
+        <label for="trafficMode">NRP 流量口径</label>
+        <select id="trafficMode" style="width:auto;margin:0 8px 12px">
+          <option value="both">两端</option><option value="client">客户端</option><option value="exit">出口</option>
+        </select>
+        <div class="grid" aria-live="polite" id="trafficSummary">
+          <div id="clientAccounting"><h4>客户端 · 已发送 / 已交付本地</h4><div></div></div>
+          <div id="exitAccounting"><h4>出口 · 已转发至目标 / 已写入回程</h4><div></div></div>
+        </div>
+        <p class="muted">仅显示当前节点本次运行的 NRP 统计。客户端按写入隧道和本地应用套接字计数，出口按写入目标和回程通道计数。撤权或断流时两端可能不同，写入成功不保证应用已收到。两端分别显示，不相加、不扣固定值。切换口径不影响配额或授权。</p>
+        <div class="live-grid" id="outMonitor">
+          <article id="nrp"><h4>NRP 节点</h4><strong>未知</strong><dl><dt>本机代号</dt><dd></dd><dt>隔离</dt><dd></dd><dt>累计中继</dt><dd></dd></dl></article>
+          <article id="proxy"><h4>本机代理</h4><strong>未知</strong><dl><dt>当前连接</dt><dd></dd><dt>发送</dt><dd></dd><dt>接收</dt><dd></dd></dl></article>
+          <article id="forward"><h4>代理转发</h4><strong>未知</strong><dl><dt>当前会话</dt><dd></dd><dt>发送</dt><dd></dd><dt>接收</dt><dd></dd></dl></article>
+          <article id="tcp_exit"><h4>TCP 出口</h4><strong>未知</strong><dl><dt>当前会话</dt><dd></dd><dt>发送</dt><dd></dd><dt>接收</dt><dd></dd></dl></article>
+        </div>
+        <p class="muted" style="margin-bottom:0">每 2 秒刷新。下方路径和上方服务卡片保留原始运行统计，出口发送指回程，接收指发往目标。未知表示未能取得有效数据。</p>
+      </div>
+      <div class="card">
+        <h3>连接路径与授权</h3>
+        <div style="overflow-x:auto">
+          <table>
+            <thead><tr><th>服务</th><th>对端代号</th><th>实际路径</th><th>当前会话</th><th>累计发送</th><th>累计接收</th><th>TCP 授权</th></tr></thead>
+            <tbody id="pathRows"></tbody>
+          </table>
+        </div>
+        <p id="forwardNote" class="muted"></p>
+        <p id="transportNote" class="muted"></p>
+        <div class="muted">两端可用代号核对同一设备。会话数为 0 时，路径仅反映此前传输。授权以出口节点记录为准。</div>
+      </div>
       <div class="grid">
-        <div class="card"><h3>版本与平台 <span class="pill pass" id="sseBadge">SSE 实时推送</span></h3><pre id="outVersion">...</pre></div>
+        <div class="card"><h3>版本与平台</h3><pre id="outVersion">...</pre></div>
         <div class="card"><h3>安全与信任状态</h3><pre id="outSecurity">...</pre></div>
-        <div class="card"><h3>监控与代理状态（实时）</h3><pre id="outMonitor">...</pre></div>
       </div>
       <div class="card">
         <h3>静态示意拓扑（Schematic Topology · S / C / R 与 E2E 中继架构示意）</h3>
@@ -285,11 +325,19 @@ async function execTo(elId, args, addHome){
   return r;
 }
 async function refreshOverview(){
+  startSSE();
   const v = await callAPI(['version']);
-  document.getElementById('outVersion').textContent = JSON.stringify(v,null,2);
+  document.getElementById('outVersion').textContent = v.result ?
+    ['版本  '+v.result.version,'系统  '+v.result.os+' / '+v.result.arch,'Go  '+(v.result.go||'未知')].join('\n') : '未知';
   if(v.result){ document.getElementById('metaBadge').textContent = `${v.result.role==='S'?'服务端':'客户端'} · ${v.result.version} · ${v.result.os}/${v.result.arch}`; }
-  await execTo('outSecurity',['security','status'],true);
-  await execTo('outMonitor',['monitor','status'],true);
+  const home = val('homeInput');
+  const sec = await callAPI(withHome(['security','status']));
+  if(home !== val('homeInput')) return;
+  const s = sec.result;
+  document.getElementById('outSecurity').textContent = s ?
+    ['双向 TLS  ' + onOff(s.mtls), '端到端中继  ' + onOff(s.e2e_relay),
+     '已吊销  ' + (s.trust_error ? '未知' : count(s.revoked_count)),
+     '证书剩余时间  ' + (Number.isInteger(s.hours_remaining) ? s.hours_remaining + ' 小时' : '未知')].join('\n') : '未知';
 }
 function runQuick(args){ execTo('outQuick',args,true); }
 let schemaFields = [];
@@ -394,30 +442,113 @@ async function loadProtocols(){
     tb.appendChild(tr);
   }
 }
-refreshOverview();
-let sse = null;
+function count(v){return Number.isSafeInteger(v) && v>=0 ? v.toLocaleString('zh-CN') : '未知'}
+function bytes(v){return count(v)==='未知' ? '未知' : count(v)+' B'}
+function onOff(v){return v===true ? '已开启' : v===false ? '已关闭' : '未知'}
+function displayPaths(data){
+  const body=document.getElementById('pathRows');
+  body.replaceChildren();
+  const labels={direct:'直连',nrp:'NRP 出口',relay:'中继',upstream:'上游代理'};
+  for(const [id,title] of [['forward','代理转发'],['tcp_exit','TCP 出口']]){
+    for(const p of data?.[id]?.paths || []){
+      const row=body.insertRow();
+      const grant=p.authorized===true?'已授权':p.authorized===false?'无有效授权':'未知';
+      const transport=({tcp:'TCP',quic:'QUIC'})[p.transport]||'承载未知';
+      const path=(labels[p.path]||'未知')+(p.path==='nrp'?' · '+transport:'');
+      const cells=[title,p.device_alias||'未知',path,count(p.active),bytes(p.bytes_sent),bytes(p.bytes_received),grant];
+      for(const v of cells) row.insertCell().textContent=v;
+    }
+  }
+  if(!body.rows.length){
+    const cell=body.insertRow().insertCell();
+    cell.colSpan=7;
+    cell.textContent='尚无可核对的路径或授权记录';
+  }
+  const f=data?.forward;
+  const errors={TIMEOUT:'连接超时',BUSY:'会话已满',NOT_RUNNING:'节点未运行',IDENTITY_MISMATCH:'设备身份不匹配',CHANNEL_FAILED:'通道中断',LOCAL_CONFLICT:'本地地址冲突',BLOCKED:'连接被阻断',TARGET_UNAVAILABLE:'目标不可用',POLICY_DENIED:'策略拒绝',GRANT_REQUIRED:'需要授权'};
+  const fault=errors[f?.last_error];
+  const note=document.getElementById('forwardNote');
+  note.textContent='转发累计拒绝 '+count(f?.denied)+' 次 · 异常 '+count(f?.errors)+' 次'+(fault?' · 上次异常为'+fault:'');
+  if(f?.state==='unknown') note.textContent='无法确认转发状态，请检查节点目录和运行记录是否仍在更新。';
+  const exit=data?.tcp_exit;
+  const totals=(exit?.transports||[]).map(v=>v.transport.toUpperCase()+' '+count(v.active)+' 个会话，发送 '+bytes(v.bytes_sent)+'，接收 '+bytes(v.bytes_received));
+  document.getElementById('transportNote').textContent=exit?.state==='running'?
+    '出口 QUIC 监听'+onOff(exit.quic_enabled)+' · '+(totals.join(' · ')||'分承载计数未知'):'';
+}
+const trafficMode=document.getElementById('trafficMode');
+const trafficKey='norain.traffic.mode.v1';
+let currentAccounting=null;
+try {
+  const choice=localStorage.getItem(trafficKey);
+  if(['client','exit','both'].includes(choice)) trafficMode.value=choice;
+} catch {}
+function renderTraffic(){
+  function pair(side,info){
+    if(info?.state!=='available') return '不可用';
+    const [sent,received]=side==='client' ? [info.bytes_sent,info.bytes_received] : [info.bytes_in,info.bytes_out];
+    const show=n=>bytes(n)==='未知'?'不可用':bytes(n);
+    return show(sent)+' / '+show(received);
+  }
+  for(const side of ['client','exit']){
+    const card=document.getElementById(side+'Accounting');
+    card.hidden=trafficMode.value!=='both' && trafficMode.value!==side;
+    const info=currentAccounting?.[side];
+    card.querySelector('div').textContent=card.hidden?'':'TCP   '+pair(side,info)+'    ·    UDP   '+pair(side,info?.udp);
+  }
+}
+trafficMode.addEventListener('change',()=>{
+  try { localStorage.setItem(trafficKey,trafficMode.value); } catch {}
+  renderTraffic();
+});
+function displayOverview(data,message){
+  currentAccounting=data?.accounting||null;
+  renderTraffic();
+  displayPaths(data);
+  const badge=document.getElementById('sseBadge');
+  badge.textContent=message;
+  badge.className='pill '+(data?'pass':'pending');
+  for(const id of ['nrp','proxy','forward','tcp_exit']){
+    const card=document.getElementById(id), info=data?.[id] || {};
+    const status=card.querySelector('strong');
+    status.dataset.state=info.state || 'unknown';
+    status.textContent=({running:'运行中',stopped:'未运行',disabled:'未启用'})[info.state] || '未知';
+    const values=id==='nrp' ? [info.device_alias||'未知',onOff(info.isolated),bytes(info.relay_bytes)] :
+      [count(info.active),bytes(info.bytes_sent),bytes(info.bytes_received)];
+    card.querySelectorAll('dd').forEach((el,i)=>el.textContent=values[i]);
+  }
+}
+let sse = null, expiry = null;
 function startSSE(){
   if(sse) sse.close();
+  clearTimeout(expiry);
+  displayOverview(null,'等待数据');
   const h = encodeURIComponent(val('homeInput'));
-  const stream = new EventSource(`/api/events?token=${TOKEN}&home=${h}`);
+  const stream = new EventSource(`/api/events?view=overview&token=${TOKEN}&home=${h}`);
   sse = stream;
+  stream.onerror = () => {
+    if(stream!==sse) return;
+    clearTimeout(expiry);
+    displayOverview(null,'推送中断，正在重连');
+  };
   stream.onmessage = ev => {
     if(stream !== sse || h !== encodeURIComponent(val('homeInput'))) return;
+    clearTimeout(expiry);
     try {
       const d = JSON.parse(ev.data);
-      document.getElementById('outMonitor').textContent = JSON.stringify(d, null, 2);
-      document.getElementById('sseBadge').textContent = 'SSE 实时 ' + (d.at||'').slice(11,19);
-    } catch {}
+      displayOverview(d.monitor,d.monitor ? '更新于 '+new Date(d.at).toLocaleTimeString('zh-CN') : '监控不可用');
+      expiry=setTimeout(()=>displayOverview(null,'数据已过期'),6000);
+    } catch {displayOverview(null,'数据不可用')}
   };
 }
-document.getElementById('homeInput').addEventListener('change', () => {
-  document.getElementById('outMonitor').textContent = '';
+document.getElementById('homeInput').addEventListener('input', () => {
+  if(sse) sse.close();
+  sse=null;
+  clearTimeout(expiry);
+  displayOverview(null,'请确认节点目录');
   document.getElementById('outSecurity').textContent = '';
-  document.getElementById('sseBadge').textContent = '正在切换节点…';
-  startSSE();
-  refreshOverview();
 });
-startSSE();
+document.getElementById('homeInput').addEventListener('change',refreshOverview);
+refreshOverview();
 </script>
 </body>
 </html>

@@ -8,35 +8,45 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
-	_ "embed"
 	"fmt"
 	"io"
 	"runtime"
+	"strings"
 )
 
-//go:embed payload.bin
-var payloadArchive []byte
+// Set by cmd/package from the exact platform archive and its license inventory.
+var payloadSHA256 string
+var licenseList = "Go.txt,go-toml.txt,x-crypto.txt,x-sys.txt,quic-go.txt,x-net.txt,vendor-notices.txt"
 
 func readPayload() (map[string][]byte, error) {
-	// Pin the complete 1.0.0-rc1 platform archive before parsing any entries.
+	// Missing or changed pins must fail before parsing any entries.
 	if runtime.GOARCH != "amd64" {
 		return nil, fmt.Errorf("unsupported setup architecture: %s", runtime.GOARCH)
 	}
-	want := "375d55c8ca9b9f1899b5a3743ddac8c94db885bf2ce8956a9bf6afe79c7d8843"
+	return readPayloadArchive(runtime.GOOS, payloadArchive, payloadSHA256)
+}
+
+func readPayloadArchive(platform string, archive []byte, want string) (map[string][]byte, error) {
 	suffix := ""
-	if runtime.GOOS == "windows" {
-		want = "50a7bbf2939afd643435dca2b7e8e0731efac3440d58aa06cd8bb22a82b42c90"
+	switch platform {
+	case "windows":
 		suffix = ".exe"
+	case "linux":
+	default:
+		return nil, fmt.Errorf("unsupported setup platform: %s", platform)
 	}
-	if fmt.Sprintf("%x", sha256.Sum256(payloadArchive)) != want {
-		return nil, fmt.Errorf("embedded %s-amd64 archive failed SHA-256 verification", runtime.GOOS)
+	if fmt.Sprintf("%x", sha256.Sum256(archive)) != want {
+		return nil, fmt.Errorf("embedded %s-amd64 archive failed SHA-256 verification", platform)
 	}
 
 	entries := make(map[string]string)
 	for _, name := range []string{"norain", "norain-server", "norains"} {
-		entries["dist/"+runtime.GOOS+"-amd64/"+name+suffix] = name + suffix
+		entries["dist/"+platform+"-amd64/"+name+suffix] = name + suffix
 	}
-	for _, name := range []string{"Go.txt", "go-toml.txt", "x-crypto.txt", "x-sys.txt"} {
+	for _, name := range strings.Split(licenseList, ",") {
+		if strings.ContainsAny(name, "/\\") || !strings.HasSuffix(name, ".txt") || entries["licenses/"+name] != "" {
+			return nil, fmt.Errorf("invalid license inventory: %q", name)
+		}
 		entries["licenses/"+name] = "licenses/" + name
 	}
 	files := make(map[string][]byte, len(entries))
@@ -56,8 +66,8 @@ func readPayload() (map[string][]byte, error) {
 		return nil
 	}
 
-	src := bytes.NewReader(payloadArchive)
-	if runtime.GOOS == "windows" {
+	src := bytes.NewReader(archive)
+	if platform == "windows" {
 		z, err := zip.NewReader(src, src.Size())
 		if err != nil {
 			return nil, err

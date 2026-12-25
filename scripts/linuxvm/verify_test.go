@@ -12,14 +12,26 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 )
 
+func TestGuestMemoryBudget(t *testing.T) {
+	for full, memory := range map[bool]string{true: "1536", false: "1024"} {
+		args := guestArgs("tools", "kernel", "image", full)
+		for flag, want := range map[string]string{"-nic": "none", "-smp": "2", "-m": memory} {
+			if i := slices.Index(args, flag); i < 0 || i+1 >= len(args) || args[i+1] != want {
+				t.Fatalf("full=%v: expected %s %s, got %v", full, flag, want, args)
+			}
+		}
+	}
+}
+
 func TestGuestEvidence(t *testing.T) {
 	plan := manifest{
-		Binaries: []binary{{"norain", "C", "a"}, {"norain-server", "S", "b"}, {"norains", "S+C", "c"}},
+		Binaries: []binary{{"norain", "C", "a"}, {"norain-server", "S", "b"}, {"norains", "S+C", "c"}, {"norain-desktop", "desktop", "d"}},
 		Configs:  []string{"minimal"},
 		Packages: []string{"internal/new", "demo/new"},
 	}
@@ -30,6 +42,8 @@ NORAIN_VM_CHECK norain-server S minimal
 NORAIN_VM_BINARY norains c
 NORAIN_VM_CHECK norains C minimal
 NORAIN_VM_CHECK norains S minimal
+NORAIN_VM_DESKTOP dry-run applied=false
+NORAIN_VM_BINARY norain-desktop d
 NORAIN_VM_LAB_OK
 NORAIN_VM_SUITE internal/new
 --- PASS: TestA (0.01s)
@@ -65,6 +79,33 @@ NORAIN_VM_PASS
 	}
 }
 
+func TestSetupGuestEvidence(t *testing.T) {
+	plan := setupManifest()
+	if plan.imageName() == (manifest{}).imageName() || len(plan.Binaries) != 0 || len(plan.Configs) != 0 {
+		t.Fatal("installer guest must be independent of release binaries")
+	}
+	log := "NORAIN_VM_SETUP_ONLY\n"
+	for _, pkg := range []string{"cmd/setup", "internal/platform", "cmd/package"} {
+		log += "NORAIN_VM_SUITE " + pkg + "\n--- PASS: TestExample (0.01s)\nPASS\nNORAIN_VM_SUITE_OK " + pkg + "\n"
+	}
+	log += "NORAIN_VM_PASS\n"
+	if tests, checks, err := verifyLog(plan, log); err != nil || len(tests) != 3 || checks != 0 {
+		t.Fatalf("installer log: tests=%v checks=%d err=%v", tests, checks, err)
+	}
+	if _, _, err := verifyLog(manifest{Packages: plan.Packages}, log); err == nil {
+		t.Fatal("installer evidence counted as a full guest run")
+	}
+	for _, bad := range []string{
+		strings.ReplaceAll(log, "NORAIN_VM_SETUP_ONLY", "NORAIN_VM_LAB_OK"),
+		strings.ReplaceAll(log, "cmd/setup", "cmd/package"),
+		strings.Replace(log, "PASS\nNORAIN_VM_SUITE_OK", "NORAIN_VM_SUITE_OK", 1),
+	} {
+		if _, _, err := verifyLog(plan, bad); err == nil {
+			t.Fatal("accepted incomplete installer evidence")
+		}
+	}
+}
+
 func TestManifestImage(t *testing.T) {
 	t.Chdir(t.TempDir())
 	must := func(err error) {
@@ -80,13 +121,13 @@ func TestManifestImage(t *testing.T) {
 	}
 	plan := manifest{
 		Binaries: []binary{{"norain", "C", ""}, {"norain-server", "S", ""}, {"norains", "S+C", ""}},
-		Configs:  []string{"minimal", "features", "advanced"},
+		Configs:  []string{"minimal", "features", "advanced", "routing"},
 		Packages: []string{".", "internal/new", "cmd/deep/new"},
 	}
 	var archiveData bytes.Buffer
 	gz := gzip.NewWriter(&archiveData)
 	tw := tar.NewWriter(gz)
-	for _, name := range []string{"dist/linux-amd64/norain", "dist/linux-amd64/norain-server", "dist/linux-amd64/norains", "configs/minimal.toml", "configs/features.toml", "configs/advanced.toml", "configs/server.toml"} {
+	for _, name := range []string{"dist/linux-amd64/norain", "dist/linux-amd64/norain-server", "dist/linux-amd64/norains", "configs/minimal.toml", "configs/features.toml", "configs/advanced.toml", "configs/server.toml", "configs/routing.toml", "docs/config-schema.json"} {
 		write(name, []byte(name))
 		must(tw.WriteHeader(&tar.Header{Name: name, Size: int64(len(name)), Mode: 0644}))
 		_, err := io.WriteString(tw, name)
@@ -149,7 +190,10 @@ func TestManifestImage(t *testing.T) {
 			t.Fatal("missing binary", b.Name)
 		}
 	}
-	for _, cfg := range []string{"minimal", "features", "advanced", "server"} {
+	if string(items["docs/config-schema.json"]) != "docs/config-schema.json" {
+		t.Fatal("missing published config schema")
+	}
+	for _, cfg := range []string{"minimal", "features", "advanced", "server", "routing"} {
 		name := fmt.Sprintf("configs/%s.toml", cfg)
 		if string(items[name]) != name {
 			t.Fatalf("missing config %s", cfg)

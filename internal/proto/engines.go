@@ -3,7 +3,10 @@ package proto
 import (
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os/exec"
+	"strconv"
 	"strings"
 )
 
@@ -24,7 +27,7 @@ func ProbeExternalEngines() []EngineInfo {
 		{Protocol: "WireGuard", Binary: "wg", License: "GPLv2 / MIT", Privileges: "Admin/CAP_NET_ADMIN for TUN", MissingErr: "ENGINE_NOT_INSTALLED (config export still works)"},
 		{Protocol: "OpenVPN", Binary: "openvpn", License: "GPLv2", Privileges: "Admin/root + TAP/TUN driver", MissingErr: "ENGINE_NOT_INSTALLED (ovpn export still works)"},
 		{Protocol: "IKEv2/IPsec", Binary: "swanctl", License: "GPLv2 / OS Built-in", Privileges: "Admin/root", MissingErr: "ENGINE_NOT_INSTALLED (profile export still works)"},
-		{Protocol: "Hysteria2", Binary: "hysteria", License: "MIT", Privileges: "Unprivileged user", MissingErr: "ENGINE_NOT_INSTALLED (hy2 URI/config export still works)"},
+		{Protocol: "Hysteria2", Binary: "hysteria", License: "MIT", Privileges: "Unprivileged user", MissingErr: "Optional reference executable absent (standard HY2 core is built in)"},
 		{Protocol: "SSH", Binary: "ssh", License: "BSD", Privileges: "Unprivileged user", MissingErr: "ENGINE_NOT_INSTALLED"},
 	}
 	for i := range specs {
@@ -85,15 +88,12 @@ verb 3
 
 // ExportHysteria2URI generates a standard hy2:// URI (strictly verifying certificates).
 func ExportHysteria2URI(auth, host string, port int, sni, tag string) (string, error) {
-	if auth == "" || host == "" || port < 1 || port > 65535 {
+	if !validHYPassword(auth) || host == "" || port < 1 || port > 65535 || strings.ContainsAny(host, " /?#@") {
 		return "", errors.New("INVALID_ARGUMENT")
 	}
 	if sni == "" {
 		sni = host
 	}
-	u := fmt.Sprintf("hy2://%s@%s:%d/?sni=%s&insecure=0", auth, host, port, sni)
-	if strings.TrimSpace(tag) != "" {
-		u += "#" + tag
-	}
-	return u, nil
+	u := url.URL{Scheme: "hy2", Host: net.JoinHostPort(host, strconv.Itoa(port)), Path: "/", User: url.User(auth), RawQuery: url.Values{"sni": {sni}, "insecure": {"0"}}.Encode(), Fragment: strings.TrimSpace(tag)}
+	return u.String(), nil
 }

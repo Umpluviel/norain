@@ -255,8 +255,14 @@ func runProxyMonitorStatus(role string, opts map[string]string) (Result, error) 
 		"home":       home,
 		"network_io": false,
 		"proxy":      Result{"state": "stopped"},
+		"forward":    forwardStatus(home),
 		"nrp":        Result{"state": "stopped"},
 	}
+	var accountingSample overviewChannel
+	if st, ok := out["forward"].(Result)["stats"].(forwardRuntime); ok {
+		accountingSample = st.accountingSample
+	}
+	out["accounting"] = accountingView(opts["--accounting"], accountingSample, overviewChannel{}, overviewChannel{})
 	if b, err := os.ReadFile(filepath.Join(home, "proxy-runtime.json")); err == nil {
 		var st proto.Stats
 		if json.Unmarshal(b, &st) == nil && st.Listen != "" {

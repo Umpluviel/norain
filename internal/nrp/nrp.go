@@ -24,6 +24,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"norain.local/norain/internal/statefile"
 )
 
 const MaxControl = 16384
@@ -60,7 +62,7 @@ func Save(path string, v any) error {
 	if e != nil {
 		return e
 	}
-	return os.Rename(f.Name(), path)
+	return statefile.Replace(f.Name(), path)
 }
 func Init(root string) (Identity, error) {
 	id := Identity{Network: ID()}

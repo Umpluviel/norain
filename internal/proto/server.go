@@ -332,25 +332,28 @@ func (s *Server) handleHTTPConnect(ctx context.Context, client net.Conn) {
 			return
 		}
 	}
-	br := bufio.NewReader(io.LimitReader(client, 8192))
+	headers := &io.LimitedReader{R: client, N: 8192}
+	br := bufio.NewReader(headers)
 	req, err := http.ReadRequest(br)
 	if err != nil {
 		s.rejected.Add(1)
 		_, _ = io.WriteString(client, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
 		return
 	}
-	if req.Method != http.MethodConnect {
-		s.rejected.Add(1)
-		_, _ = io.WriteString(client, "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")
-		return
-	}
 	if s.opt.Username != "" {
 		auth := req.Header.Get("Proxy-Authorization")
 		if !s.verifyBasicAuth(auth) {
 			s.rejected.Add(1)
-			_, _ = io.WriteString(client, "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"norain\"\r\nContent-Length: 0\r\n\r\n")
+			_, _ = io.WriteString(client, "HTTP/1.1 407 Proxy Authentication Required\r\nConnection: close\r\nProxy-Authenticate: Basic realm=\"norain\"\r\nContent-Length: 0\r\n\r\n")
 			return
 		}
+	}
+	if req.Method != http.MethodConnect {
+		// Keep the 8 KiB limit on headers only. ReadRequest may have
+		// buffered the first part of a body in the same packet.
+		headers.N = 1<<63 - 1
+		s.forwardAbsoluteHTTP(ctx, client, req)
+		return
 	}
 	target := req.Host
 	if !s.allowed(target) {

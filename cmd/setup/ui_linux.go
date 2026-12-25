@@ -44,8 +44,9 @@ func notify(msg string, failed bool) {
 }
 
 const (
-	profileBegin = "# >>> norain path >>>"
-	profileEnd   = "# <<< norain path <<<"
+	profileBegin     = "# >>> norain path >>>"
+	profileEnd       = "# <<< norain path <<<"
+	profileSeparator = "# norain: added preceding newline"
 )
 
 // Bash may source more than one profile. Guard the export at shell startup
@@ -73,8 +74,10 @@ func editProfile(text, dir string, add bool) (string, bool, error) {
 		if !add {
 			return text, false, nil
 		}
+		// Remember whether the separator is ours for an exact uninstall.
 		if text != "" && !strings.HasSuffix(text, "\n") {
 			text += "\n"
+			guard = profileSeparator + "\n" + guard
 		}
 		return text + profileBegin + "\n" + guard + profileEnd + "\n", false, nil
 	}
@@ -106,10 +109,19 @@ func editProfile(text, dir string, add bool) (string, bool, error) {
 		}
 		body = keep.String()
 	}
+	prefix := strings.Join(lines[:first], "")
+	suffix := strings.Join(lines[last+1:], "")
+	if body == profileSeparator+"\n" || body == profileSeparator+"\r\n" {
+		body = ""
+		// Later user additions must still start on their own line.
+		if suffix == "" {
+			prefix = strings.TrimSuffix(prefix, "\n")
+		}
+	}
 	if body != "" {
 		body = lines[first] + body + lines[last]
 	}
-	return strings.Join(lines[:first], "") + body + strings.Join(lines[last+1:], ""), found, nil
+	return prefix + body + suffix, found, nil
 }
 
 type profileFile struct {

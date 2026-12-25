@@ -1,0 +1,13 @@
+# Only the selected exit resolves service.test. Both nodes need the same
+# route choices, plus independent permissions for the peer and destination.
+[features]
+proxy = true
+
+[policy]
+default = "deny"
+routes = [
+  "10 proxy:S1 service.test 8443",
+  "10 proxy:S1 127.0.0.1/32 8443",
+  "20 direct 127.0.0.1 8080",
+  "90 block 127.0.0.2 8443",
+]

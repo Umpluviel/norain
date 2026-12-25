@@ -39,7 +39,8 @@ func main() {
 
 type record struct {
 	platform.Manifest
-	SetupVersion string `json:"setup_version,omitempty"`
+	SetupVersion   string `json:"setup_version,omitempty"`
+	KeepLicenseDir bool   `json:"keep_license_dir,omitempty"`
 }
 type state struct {
 	record
@@ -60,12 +61,39 @@ func readRegular(path string, limit int64) ([]byte, error) {
 	return os.ReadFile(path)
 }
 
+// Keep system changes scoped to one installation. Tests substitute in-memory
+// login and PATH stores while exercising the real file and manifest operations.
+type installer struct {
+	readPayload   func() (map[string][]byte, error)
+	readStartup   func(string) (string, error)
+	updateStartup func(string, string) error
+	pathAvailable func(string) (bool, error)
+	changePath    func(string, bool) (bool, func() error, error)
+}
+
+func systemInstaller() installer {
+	return installer{
+		readPayload: readPayload, readStartup: readStartup, updateStartup: updateStartup,
+		pathAvailable: pathAvailable, changePath: changePath,
+	}
+}
+
 func inspect(dir string) (state, error) {
+	return systemInstaller().inspect(dir)
+}
+
+func (in installer) inspect(dir string) (state, error) {
 	var s state
 	raw, err := readRegular(filepath.Join(dir, manifestName), 64<<10)
 	if err == nil {
 		s.original = raw
-		if json.Unmarshal(raw, &s.record) != nil || s.Dir != dir || len(s.Binaries) == 0 || (s.SetupVersion != "" && s.SetupVersion != version.Current) || (s.PathAdded && s.PathBackend != pathBackend) {
+		if json.Unmarshal(raw, &s.record) != nil || s.Dir != dir || len(s.Binaries) == 0 || (s.PathAdded && s.PathBackend != pathBackend) {
+			return s, errors.New("安装记录无效或来自其他版本，请先检查清单")
+		}
+		if s.SetupVersion == version.Previous {
+			return s, fmt.Errorf("检测到 %s。请用 %s 原安装器维护或卸载旧版，再安装 %s。可另解压便携包试用，旧文件已保留", version.Previous, version.Previous, version.Current)
+		}
+		if s.SetupVersion != "" && s.SetupVersion != version.Current {
 			return s, errors.New("安装记录无效或来自其他版本，请先检查清单")
 		}
 		for i, b := range s.Binaries {
@@ -78,8 +106,8 @@ func inspect(dir string) (state, error) {
 	} else {
 		s.Dir = dir
 	}
-	s.startup, s.startupErr = readStartup(dir)
-	s.pathPresent, err = pathAvailable(dir)
+	s.startup, s.startupErr = in.readStartup(dir)
+	s.pathPresent, err = in.pathAvailable(dir)
 	return s, err
 }
 
@@ -98,6 +126,20 @@ func checkDirectory(path string) error {
 		return fmt.Errorf("请使用非链接目录 %s", path)
 	}
 	return nil
+}
+
+func removeOriginalDirectory(path string, original os.FileInfo) error {
+	current, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !current.IsDir() || !os.SameFile(original, current) {
+		return fmt.Errorf("保留已被替换的目录 %s", path)
+	}
+	return os.Remove(path)
 }
 
 // Publish only to vacant paths. Backups are kept until the manifest commits.
@@ -157,7 +199,13 @@ func (t *transaction) swap(path string, old, next []byte, mode os.FileMode) erro
 		if e != nil {
 			return e
 		}
+		// Writing through the published hard link also modifies the staging
+		// inode. Compare against the original bytes before undoing the link.
 		if !os.SameFile(a, b) {
+			return fmt.Errorf("保留外部变动 %s", path)
+		}
+		current, err := readRegular(path, int64(len(next)))
+		if err != nil || !bytes.Equal(current, next) {
 			return fmt.Errorf("保留外部变动 %s", path)
 		}
 		return os.Remove(path)
@@ -165,7 +213,11 @@ func (t *transaction) swap(path string, old, next []byte, mode os.FileMode) erro
 	return nil
 }
 
-func apply(before state, want options, report progress) (err error) {
+func apply(before state, want options, report progress) error {
+	return systemInstaller().apply(before, want, report)
+}
+
+func (in installer) apply(before state, want options, report progress) (err error) {
 	dir := before.Dir
 	removing := len(want.selected) == 0
 	if removing && len(before.Binaries) == 0 {
@@ -177,7 +229,7 @@ func apply(before state, want options, report progress) (err error) {
 		}
 	}
 	report(5, "正在校验内嵌发行包")
-	files, err := readPayload()
+	files, err := in.readPayload()
 	if err != nil {
 		return err
 	}
@@ -194,7 +246,7 @@ func apply(before state, want options, report progress) (err error) {
 		return fmt.Errorf("无法独占安装目录，请关闭其他安装或设置窗口：%w", err)
 	}
 	defer os.Remove(lock)
-	current, err := inspect(dir)
+	current, err := in.inspect(dir)
 	if err != nil {
 		return err
 	}
@@ -212,16 +264,22 @@ func apply(before state, want options, report progress) (err error) {
 	tx := transaction{stage: stage}
 	defer tx.finish(&err)
 	licenseDir := filepath.Join(dir, "norain-licenses")
+	created := false
 	if !removing {
 		if err = os.Mkdir(licenseDir, 0755); err != nil && !os.IsExist(err) {
 			return err
 		}
-		if err == nil {
-			tx.undo = append(tx.undo, func() error { return os.Remove(licenseDir) })
-		}
+		created = err == nil
 	}
-	if err = checkDirectory(licenseDir); err != nil && (!removing || !os.IsNotExist(err)) {
-		return err
+	licenseInfo, statErr := os.Lstat(licenseDir)
+	if statErr != nil && (!removing || !os.IsNotExist(statErr)) {
+		return statErr
+	}
+	if licenseInfo != nil && (!licenseInfo.IsDir() || licenseInfo.Mode()&os.ModeSymlink != 0) {
+		return fmt.Errorf("请使用非链接目录 %s", licenseDir)
+	}
+	if created {
+		tx.undo = append(tx.undo, func() error { return removeOriginalDirectory(licenseDir, licenseInfo) })
 	}
 	var keys []string
 	for k := range files {
@@ -264,29 +322,29 @@ func apply(before state, want options, report progress) (err error) {
 	}
 	report(74, "正在核对当前用户登录项")
 	if auto != before.startup {
-		check, e := readStartup(dir)
+		check, e := in.readStartup(dir)
 		if e != nil || check != before.startup {
 			return errors.New("登录项已更改，请重新打开安装器")
 		}
-		if err = updateStartup(dir, auto); err != nil {
+		if err = in.updateStartup(dir, auto); err != nil {
 			return err
 		}
 		tx.undo = append(tx.undo, func() error {
-			now, e := readStartup(dir)
+			now, e := in.readStartup(dir)
 			if e != nil {
 				return e
 			}
 			if now != auto {
 				return errors.New("登录项已被其他程序更改")
 			}
-			return updateStartup(dir, before.startup)
+			return in.updateStartup(dir, before.startup)
 		})
 	}
 	report(84, "正在核对用户 PATH")
 	keepPath := !removing && want.path
 	owned := before.PathAdded
 	if (keepPath && !before.pathPresent) || (!keepPath && owned) {
-		changed, undo, e := changePath(dir, keepPath)
+		changed, undo, e := in.changePath(dir, keepPath)
 		if e != nil {
 			return e
 		}
@@ -298,7 +356,11 @@ func apply(before state, want options, report progress) (err error) {
 	report(95, "正在更新安装清单")
 	var next []byte
 	if !removing {
-		r := record{Manifest: platform.Manifest{Dir: dir, Binaries: want.selected, PathAdded: owned, PathBackend: pathBackend, UpdatedAt: time.Now().UTC()}, SetupVersion: version.Current}
+		r := record{
+			Manifest:       platform.Manifest{Dir: dir, Binaries: want.selected, PathAdded: owned, PathBackend: pathBackend, UpdatedAt: time.Now().UTC()},
+			SetupVersion:   version.Current,
+			KeepLicenseDir: !created && (before.SetupVersion == "" || before.KeepLicenseDir),
+		}
 		if next, err = json.MarshalIndent(r, "", "  "); err != nil {
 			return err
 		}
@@ -306,8 +368,9 @@ func apply(before state, want options, report progress) (err error) {
 	if err = tx.swap(filepath.Join(dir, manifestName), before.original, next, 0644); err != nil {
 		return err
 	}
-	if removing && before.SetupVersion != "" {
-		_ = os.Remove(licenseDir)
+	if removing && before.SetupVersion != "" && !before.KeepLicenseDir && licenseInfo != nil {
+		// The manifest is committed. Leave nonempty or replaced directories alone.
+		_ = removeOriginalDirectory(licenseDir, licenseInfo)
 	}
 	return nil
 }

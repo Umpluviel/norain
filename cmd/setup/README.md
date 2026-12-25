@@ -1,13 +1,15 @@
-# Norain 1.0.0-rc1 安装助手
+# Norain 1.0.0-rc2 安装助手
 
-适用 Windows 和 Linux 的 x86-64 设备。仅安装到当前用户目录，无需管理员权限或 `sudo`。**安装器未签名，尚未运行测试。** 请先在获授权的隔离环境中使用。
+安装助手只管理当前用户的三个命令行组件。独立桌面程序 `norain-desktop` 在便携包里，需另行解压。两个安装器均为本地离线构建，未签名，未通过真实系统安装及登录验收。先在获授权的隔离机器核对 `dist/installer-checksums.txt`，摘要不符时停止。
 
-|平台|安装器|默认目录|
+|平台|安装器文件|默认目录|
 |---|---|---|
-|Windows|[norain-1.0.0-rc1-windows-amd64-setup.exe](https://github.com/Umpluviel/norain/releases/download/1.0.0-rc1/norain-1.0.0-rc1-windows-amd64-setup.exe)|`%LOCALAPPDATA%\Norain\bin`|
-|Linux|[norain-1.0.0-rc1-linux-amd64.run](https://github.com/Umpluviel/norain/releases/download/1.0.0-rc1/norain-1.0.0-rc1-linux-amd64.run)|`~/.local/bin`|
+|Windows x64|`norain-1.0.0-rc2-windows-amd64-setup.exe`|`%LOCALAPPDATA%\Norain\bin`|
+|Linux x64|`norain-1.0.0-rc2-linux-amd64.run`|`~/.local/bin`|
 
-同时下载 [SHA256SUMS-installers](https://github.com/Umpluviel/norain/releases/download/1.0.0-rc1/SHA256SUMS-installers)。运行前核对同名文件的 SHA-256，摘要不一致时停止。Windows 可用 PowerShell 的 `Get-FileHash -Algorithm SHA256 .\norain-1.0.0-rc1-windows-amd64-setup.exe`，Linux 可用 `sha256sum norain-1.0.0-rc1-linux-amd64.run`。
+Windows 在 `dist` 下执行 `Get-FileHash -Algorithm SHA256 .\norain-1.0.0-rc2-windows-amd64-setup.exe` 并比对该行。Linux 在同目录执行 `sha256sum -c installer-checksums.txt` 核对两份文件。
+
+**旧版维护**　保留 `1.0.0-rc1` 原安装器、安装清单和设置助手。旧清单没有每个旧文件的可核验摘要。新版检测到旧安装会提示并停止，避免覆盖或移除用户文件。要修改、修复或卸载旧版，请使用原安装器。需要迁移时先备份配置与身份，退出旧进程，用旧版卸载后再安装新版。仅试用新版可将便携包解压到另一目录，使用独立的临时身份。
 
 ## Windows
 
@@ -29,11 +31,11 @@
 
 ## Linux
 
-在下载目录执行以下命令，按提示确认安装三个程序。
+在交付的 `dist` 目录执行以下命令，按提示确认安装三个程序。
 
 ```sh
-chmod +x ./norain-1.0.0-rc1-linux-amd64.run
-./norain-1.0.0-rc1-linux-amd64.run
+chmod +x ./norain-1.0.0-rc2-linux-amd64.run
+./norain-1.0.0-rc2-linux-amd64.run
 ```
 
 首次安装按需更新用户 PATH，新开终端或重新登录后生效。再次安装默认保留已有设置。
@@ -41,35 +43,45 @@ chmod +x ./norain-1.0.0-rc1-linux-amd64.run
 - `--yes` 跳过确认，可用于安装或卸载。
 - `--no-path` 跳过新增 PATH，并移除由该安装器添加的目录项。
 - `--autostart` 只在登录图形桌面后打开控制台，`--no-autostart` 关闭此项。无桌面环境请使用 CLI。
-- 卸载时运行 `./norain-1.0.0-rc1-linux-amd64.run --uninstall`。
+- 卸载时运行 `./norain-1.0.0-rc2-linux-amd64.run --uninstall`。
 
 两个平台都依据安装清单管理文件。请保留同版本安装器和安装目录中的 `install-manifest.json`。目标文件系统需支持硬链接。遇到未登记、被修改或版本不匹配的文件时，先核对归属和备份，避免直接覆盖。
 
+## 当前源码新增的维护操作
+
+本节适用于用当前源码重建的安装器。Linux 可先运行 `./norain-setup --help` 确认列出 `--components`。示例假定将本地构建输出命名为 `norain-setup`。
+
+```sh
+./norain-setup --components norain,norains
+./norain-setup --components norain-server
+./norain-setup --uninstall
+```
+
+每行是一次独立操作。第一行只保留客户端和双角色程序。第二行只保留服务端，会移除已经登记的客户端和双角色程序。第三行卸载全部。更改前请检查列出的移除项。
+
+- `--components` 接受要保留的**完整列表**。使用英文逗号分隔，不加空格。空项、重复项、未知名称和与 `--uninstall` 混用都会被拒绝。省略时首次全选，之后沿用本安装器上次登记的组件。
+- Linux 移除原自启程序时默认关闭该登录项。新增桌面自启须包含 `norain` 并指定 `--autostart`。Windows 保留自启勾选时，旧控制台登录项可切换到其他非服务端组件。若启动设置中指定的组件即将移除，请先更换组件或关闭自启。安装前已由用户配置的 PATH 项予以保留。
+- **从当前源码另行编译的单程序 CLI** 与新版安装器共用安装目录锁。`install` 和 `uninstall` 遇到安装器清单会停止。单程序首次安装也需要支持硬链接的文件系统。请继续使用同版本安装器维护。
+- 如果回退报告备份目录，请先保留这个目录和当前文件。核对清单、修改时间与内容后再决定恢复哪个版本。遇到目录锁时先确认安装器和设置窗口是否正在操作，避免直接删除锁或暂存目录。
+
+## 不安装程序的离线回归
+
+在仓库根目录运行以下命令。首条适用于两个平台，第二条只适用于 Windows。
+
+```sh
+go test -mod=vendor -count=1 '-tags=norain_setup,norain_fixture' ./cmd/setup
+go test -mod=vendor -count=1 -tags=norain_settings ./cmd/setup
+```
+
+测试使用临时文件和模拟设置，无需下载原包。`norain_fixture` 的替身只在测试中定义，正式构建嵌入本轮归档的固定摘要。Linux 还在临时 HOME 中写入并核对 shell 配置和桌面自启文件。Windows 注册表、真实登录及图形安装器交互需单独验收。
+
 ## 离线复建
 
-准备 Go 1.27.5、包含本目录和 `vendor/` 的两份干净源码副本，以及[原始 Windows ZIP](https://github.com/Umpluviel/norain/releases/download/1.0.0-rc1/norain-1.0.0-rc1-windows-amd64.zip) 和[原始 Linux tar.gz](https://github.com/Umpluviel/norain/releases/download/1.0.0-rc1/norain-1.0.0-rc1-linux-amd64.tar.gz)。按 [SHA256SUMS](https://github.com/Umpluviel/norain/releases/download/1.0.0-rc1/SHA256SUMS) 核对原包，不要解压再打包。[嵌入逻辑](payload.go) 固定了两个原包的摘要。
-
-以下命令使用 POSIX shell，在各自源码副本的根目录执行。将对应原包放在该副本的上一级目录。生成的 `payload.bin` 和 `settings.bin` 仅供本地构建。
-
-**Windows** 先构建设置助手，再将其嵌入安装器。
+使用 Go 1.27.5，在完整源码包的独立解压目录中执行以下命令。构建器使用本地 vendor，禁用在线模块和工具链下载。
 
 ```sh
-(
-  set -e
-  export GOOS=windows GOARCH=amd64 CGO_ENABLED=0 GOTOOLCHAIN=local GOPROXY=off
-  cp ../norain-1.0.0-rc1-windows-amd64.zip cmd/setup/payload.bin
-  go build -mod=vendor -trimpath -buildvcs=false -ldflags='-s -w -H=windowsgui' -tags norain_settings -o cmd/setup/settings.bin ./cmd/setup
-  go build -mod=vendor -trimpath -buildvcs=false -ldflags='-s -w -H=windowsgui' -tags norain_setup -o norain-1.0.0-rc1-windows-amd64-setup.exe ./cmd/setup
-)
+go run -mod=vendor -trimpath ./cmd/build
+go run -mod=vendor -trimpath ./cmd/package
 ```
 
-**Linux** 只需构建安装器。
-
-```sh
-(
-  set -e
-  export GOOS=linux GOARCH=amd64 CGO_ENABLED=0 GOTOOLCHAIN=local GOPROXY=off
-  cp ../norain-1.0.0-rc1-linux-amd64.tar.gz cmd/setup/payload.bin
-  go build -mod=vendor -trimpath -buildvcs=false -ldflags='-s -w' -tags norain_setup -o norain-1.0.0-rc1-linux-amd64.run ./cmd/setup
-)
-```
+打包工具先生成两个平台归档，再在临时目录构建 Windows 登录设置助手和两份安装器。每份安装器嵌入对应归档、其 SHA-256 和许可清单，解析前须核对归档摘要。执行 `go run -mod=vendor -trimpath ./cmd/verify` 会从生成的源码 ZIP 再构建、比对所有产物，只运行安装器夹具测试。此流程不启动安装器。

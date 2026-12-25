@@ -4,60 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"net"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"time"
 
 	"norain.local/norain/internal/nrp"
-	"norain.local/norain/internal/proto"
 	"norain.local/norain/internal/scan"
 	"norain.local/norain/internal/transfer"
 )
-
-func runProxyForward(role string, opts map[string]string, flags map[string]bool) (Result, error) {
-	if err := checkModuleEnabled(role, "proxy", opts); err != nil {
-		return nil, err
-	}
-	listen := opts["--listen"]
-	if listen == "" {
-		listen = "127.0.0.1:1080"
-	}
-	rProto := opts["--protocol"]
-	if rProto == "" {
-		rProto = "https"
-	}
-	endpoint := opts["--endpoint"]
-	if endpoint == "" {
-		return nil, errors.New("INVALID_ARGUMENT")
-	}
-	if flags["--dry-run"] {
-		return Result{
-			"action":          "proxy_forward",
-			"listen":          listen,
-			"remote_protocol": rProto,
-			"remote_endpoint": endpoint,
-			"applied":         false,
-			"network_io":      false,
-		}, nil
-	}
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer cancel()
-	var bound string
-	err := proto.ServeForward(ctx, proto.ForwardOptions{
-		Listen:         listen,
-		RemoteProtocol: rProto,
-		RemoteEndpoint: endpoint,
-		Username:       opts["--user"],
-		Password:       opts["--pass"],
-		CAFile:         opts["--ca"],
-	}, func(addr string) {
-		bound = addr
-		fmt.Fprintf(os.Stderr, "Norain proxy forward (SOCKS5+HTTP) listening on %s -> %s://%s\n", addr, rProto, endpoint)
-	})
-	return Result{"state": "stopped", "listen": bound, "remote_endpoint": endpoint}, err
-}
 
 func runPeerCmd(role string, words []string, opts map[string]string, flags map[string]bool) (Result, error) {
 	home := opts["--home"]
@@ -107,6 +62,28 @@ func runPeerCmd(role string, words []string, opts map[string]string, flags map[s
 	}
 }
 
+// Status polling must not resolve hostnames or follow remote runtime addresses.
+func loopbackStatusNode(role, home string) (*nrp.Node, nrp.Address, error) {
+	n, err := nrp.Load(home)
+	if err != nil {
+		return nil, nrp.Address{}, err
+	}
+	if !nodeMatchesRole(n, role) {
+		return nil, nrp.Address{}, errors.New("IDENTITY_MISMATCH")
+	}
+	addr, err := nrp.Local(n)
+	if err != nil {
+		return nil, nrp.Address{}, err
+	}
+	if addr.Host == "" || addr.Host == "localhost" || net.ParseIP(addr.Host).IsUnspecified() {
+		addr.Host = nrp.Host
+	}
+	if !net.ParseIP(addr.Host).IsLoopback() {
+		return nil, nrp.Address{}, errors.New("POLICY_DENIED")
+	}
+	return n, addr, nil
+}
+
 func runTransferQueueCmd(role string, words []string, opts map[string]string, flags map[string]bool) (Result, error) {
 	if err := checkModuleEnabled(role, "transfer", opts); err != nil {
 		return nil, err
@@ -117,11 +94,28 @@ func runTransferQueueCmd(role string, words []string, opts map[string]string, fl
 	}
 	verb := words[1]
 	if verb == "status" {
+		if flags["--live"] {
+			if flags["--dry-run"] {
+				return Result{"action": "transfer_status", "source": "live", "applied": false, "network_io": false}, nil
+			}
+			n, addr, err := loopbackStatusNode(role, home)
+			if err != nil {
+				return nil, err
+			}
+			rep, err := nrp.Call(n, addr, nrp.Object{"action": "transfer_status"})
+			if err != nil {
+				return nil, err
+			}
+			if _, ok := rep["tasks"].([]any); !ok {
+				return nil, errors.New("INCOMPATIBLE")
+			}
+			return Result{"home": home, "tasks": rep["tasks"], "source": "live", "network_io": true}, nil
+		}
 		list, err := transfer.ListTasks(home)
 		if err != nil {
 			return nil, err
 		}
-		return Result{"home": home, "tasks": list, "network_io": false}, nil
+		return Result{"home": home, "tasks": list, "source": "persisted", "network_io": false}, nil
 	}
 	if len(words) != 3 {
 		return nil, errors.New("INVALID_ARGUMENT")
