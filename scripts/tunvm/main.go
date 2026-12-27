@@ -183,7 +183,7 @@ func main() {
 	if !strings.Contains(log, "\nTUN_VM_PASS\n") || strings.Contains(log, "panic:") || strings.Contains(log, "TUN_VM_FAIL") {
 		panic("guest failed")
 	}
-	for _, required := range []string{"CHECK module=loaded nic=none", "CHECK route_mode=lan ", "CHECK route_mode=split ", "CHECK route_mode=global ", "CHECK cli=run signal=9 resolver=restored", "CHECK cli=restore external_change=preserved", "CHECK resolver=guest-static", "CHECK TestProcessGuard=passed", "CHECK TestLinuxTUNPreview=passed"} {
+	for _, required := range []string{"CHECK module=loaded nic=none", "CHECK route_mode=lan ", "CHECK route_mode=split ", "CHECK route_mode=global ", "CHECK cli=run signal=9 resolver=restored", "CHECK cli=restore external_change=preserved", "CHECK resolver=guest-static", "CHECK TestProcessGuard=passed", "CHECK TestApplicationDNSRouting=passed", "CHECK TestLinuxTUNPreview=passed"} {
 		if !strings.Contains("\n"+log, "\n"+required) {
 			panic("missing check: " + required)
 		}

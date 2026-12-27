@@ -2,6 +2,7 @@ package nrp
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -26,7 +27,7 @@ import (
 var transferControlTimeout time.Duration
 
 func isLongTransferAction(action string) bool {
-	return action == "transfer_send" || action == "transfer_get" || action == "transfer_put" ||
+	return action == "transfer_enqueue" || action == "transfer_send" || action == "transfer_get" || action == "transfer_put" ||
 		action == "transfer_resume" || action == "transfer_query"
 }
 
@@ -63,7 +64,34 @@ func Local(n *Node) (Address, error) {
 	if err != nil || json.Unmarshal(b, &address) != nil || address.Device != n.Device || address.Port < 1 || address.Port > 65535 {
 		return Address{}, errors.New("NOT_RUNNING")
 	}
+	if ip := net.ParseIP(address.Host); ip != nil && ip.IsUnspecified() {
+		if ip.To4() != nil {
+			address.Host = Host
+		} else {
+			address.Host = "::1"
+		}
+	}
 	return address, nil
+}
+
+// finishFrames is used only after the final application frame of a dedicated
+// connection. TLS Close alone sends our alert and closes TCP with the peer's
+// alert potentially unread. That can reset the socket on either platform.
+// Neither EOF nor an alert is a substitute for the verified application frame.
+func finishFrames(conn *tls.Conn) {
+	if conn == nil {
+		return
+	} // A fully staged file can enter local finalization without a stream.
+	const grace = 300 * time.Millisecond
+	// crypto/tls sets its own write timeout for close_notify. Also bound the
+	// underlying transport, including when the peer never reads our alert.
+	timer := time.AfterFunc(grace, func() { _ = conn.NetConn().Close() })
+	defer timer.Stop()
+	if conn.SetReadDeadline(time.Now().Add(grace)) != nil || conn.CloseWrite() != nil {
+		return
+	}
+	var extra [1]byte
+	_, _ = conn.Read(extra[:]) // consume the peer alert, never drain unbounded input
 }
 
 func Call(n *Node, address Address, request Object) (Object, error) {
@@ -126,12 +154,15 @@ func callOnConn(n *Node, address Address, request Object, conn net.Conn) (Object
 	if reply["operation_id"] != msg["operation_id"] || reply["device"] != address.Device || reply["version"] != float64(1) {
 		return nil, errors.New("INCOMPATIBLE")
 	}
+	if c, ok := conn.(*tls.Conn); ok {
+		finishFrames(c)
+	}
 	if code, ok := reply["error"].(string); ok {
 		if strings.HasPrefix(code, "PERSIST_FAILED") {
 			return nil, errors.New("PERSIST_FAILED")
 		}
 		switch code {
-		case "POLICY_DENIED", "GRANT_REQUIRED", "TARGET_UNAVAILABLE", "TARGET_EXISTS", "PATH_ESCAPE", "SYMLINK_ESCAPE", "IDENTITY_MISMATCH", "INCOMPATIBLE", "UNSUPPORTED", "INVALID_ARGUMENT", "CHANNEL_FAILED", "BUSY", "INTEGRITY_MISMATCH", "QUORUM_UNAVAILABLE", "ALREADY_CLAIMED", "STALE_GENERATION", "RESULT_UNKNOWN", "CONTROL_TIMEOUT", "CANCELLED", "PAUSED", "INVALID_STATE", "IO_FAILED", "PERSIST_FAILED":
+		case "POLICY_DENIED", "GRANT_REQUIRED", "TARGET_UNAVAILABLE", "TARGET_EXISTS", "PATH_ESCAPE", "SYMLINK_ESCAPE", "IDENTITY_MISMATCH", "INCOMPATIBLE", "UNSUPPORTED", "INVALID_ARGUMENT", "CHANNEL_FAILED", "BUSY", "INTEGRITY_MISMATCH", "QUORUM_UNAVAILABLE", "ALREADY_CLAIMED", "STALE_GENERATION", "RESULT_UNKNOWN", "CONTROL_TIMEOUT", "CANCELLED", "PAUSED", "INVALID_STATE", "IO_FAILED", "DISK_FULL", "PERSIST_FAILED":
 			return nil, errors.New(code)
 		}
 		return nil, errors.New("CHANNEL_FAILED")
@@ -172,6 +203,7 @@ type Service struct {
 	signals         []SignalEvent
 	activeTargets   map[string]struct{}
 	transferMu      sync.Mutex
+	incoming        map[string]transfer.TaskState
 	activeTransfers map[string]*activeTransfer
 	transferWG      sync.WaitGroup
 }
@@ -250,12 +282,25 @@ func (s *Service) releaseTarget(path string) {
 }
 
 func (s *Service) active() []Address {
+	var members map[string]IssuedDevice
+	if s.node != nil && s.node.IsServer() && s.node.Coordinator != "" {
+		st, e := s.node.roster()
+		if e != nil {
+			return []Address{}
+		}
+		members = st.Devices
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var list = []Address{}
 	for name, r := range s.records {
 		if time.Now().Before(r.expires) {
-			_ = name
+			if members != nil {
+				member, ok := members[name]
+				if !ok || member.RemovedAt != nil {
+					continue
+				}
+			}
 			list = append(list, r.address)
 		}
 	}
@@ -291,6 +336,9 @@ func isValidPeerHost(h string) bool {
 }
 
 func (s *Service) process(peer, remoteHost, peerRole string, r Object) (Object, error) {
+	return s.processAuthenticated(peer, remoteHost, peerRole, "", r)
+}
+func (s *Service) processAuthenticated(peer, remoteHost, peerRole, fingerprint string, r Object) (Object, error) {
 	action, _ := r["action"].(string)
 	self := peer == s.node.Device
 	server := s.node.IsServer()
@@ -301,6 +349,19 @@ func (s *Service) process(peer, remoteHost, peerRole string, r Object) (Object, 
 		return nil, errors.New("POLICY_DENIED")
 	}
 	switch action {
+	case "observed_address":
+		if !server || self || peerRole != "client" || s.isolated.Load() {
+			return nil, errors.New("POLICY_DENIED")
+		}
+		return Object{"observed_source": remoteHost}, nil
+	case "tcp_exit_check":
+		if !server || self || peerRole != "client" || len(r) != 4 || s.isolated.Load() || s.tcpExit == nil || s.tcpExit.clients[peer] == nil {
+			return nil, errors.New("POLICY_DENIED")
+		}
+		if _, err := s.store.CheckGrant(s.node.Network, peer, s.node.Device, "tcp_connect", time.Now()); err != nil {
+			return nil, err
+		}
+		return Object{"authorized": true}, nil
 	case "exit_capabilities":
 		if !server || peerRole != "client" || s.isolated.Load() || len(r) != 4 {
 			return nil, errors.New("POLICY_DENIED")
@@ -334,6 +395,14 @@ func (s *Service) process(peer, remoteHost, peerRole string, r Object) (Object, 
 		}
 		s.recordSignal(ev)
 		return Object{"accepted": true, "signal": ev}, nil
+	case "file_write_check":
+		if s.isolated.Load() {
+			return nil, errors.New("POLICY_DENIED")
+		}
+		if _, err := s.store.CheckGrant(s.node.Network, peer, s.node.Device, "file_write", time.Now()); err != nil {
+			return nil, err
+		}
+		return Object{"authorized": true}, nil
 	case "grant_submit":
 		if s.isolated.Load() {
 			return nil, errors.New("POLICY_DENIED")
@@ -341,11 +410,41 @@ func (s *Service) process(peer, remoteHost, peerRole string, r Object) (Object, 
 		grantAction, _ := r["grant_action"].(string)
 		ttlF, _ := r["ttl_seconds"].(float64)
 		opID, _ := r["operation_id"].(string)
-		g, err := s.store.SubmitRequest(s.node.Network, peer, s.node.Device, grantAction, int(ttlF), opID)
+		if control.IsManagement(grantAction) {
+			if !server || peerRole != "client" || s.node.Coordinator != s.node.Device || ttlF != float64(int(ttlF)) {
+				return nil, errors.New("POLICY_DENIED")
+			}
+			st, err := s.node.roster()
+			if err != nil || !currentMember(st, peer, fingerprint, "client") {
+				return nil, errors.New("POLICY_DENIED")
+			}
+		}
+		g, err := s.store.SubmitBoundRequest(s.node.Network, peer, s.node.Device, grantAction, int(ttlF), opID, fingerprint)
 		if err != nil {
 			return nil, err
 		}
 		return Object{"grant": g}, nil
+	case "permission_status":
+		if self || s.isolated.Load() {
+			return nil, errors.New("POLICY_DENIED")
+		}
+		return s.permissionPage(peer, "", r), nil
+	case "manage":
+		if !server || self || peerRole != "client" || s.isolated.Load() || s.node.Coordinator != s.node.Device {
+			return nil, errors.New("POLICY_DENIED")
+		}
+		return s.manage(peer, fingerprint, r)
+	case "member_check":
+		id, _ := r["target"].(string)
+		fp, _ := r["fingerprint"].(string)
+		if !server || s.isolated.Load() || peerRole != "client" || !ValidDeviceID(id) || len(fp) != 64 || len(r) != 6 {
+			return nil, errors.New("POLICY_DENIED")
+		}
+		st, e := s.node.roster()
+		if e != nil || !currentMember(st, id, fp, "client") {
+			return nil, errors.New("POLICY_DENIED")
+		}
+		return Object{"active": true, "target": id, "fingerprint": fp}, nil
 	case "register":
 		if !server || peer == s.node.Device || !ValidDeviceID(peer) {
 			return nil, errors.New("POLICY_DENIED")
@@ -454,6 +553,14 @@ func (s *Service) process(peer, remoteHost, peerRole string, r Object) (Object, 
 	if !self {
 		return nil, errors.New("POLICY_DENIED")
 	}
+	var limit int
+	if value, ok := r["limit_mbps"]; ok {
+		rate, ok := value.(float64)
+		if !ok || rate < 0 || rate > 100000 || rate != float64(int(rate)) {
+			return nil, errors.New("INVALID_ARGUMENT")
+		}
+		limit = int(rate)
+	}
 	switch action {
 	case "stop":
 		return Object{"state": "stopping"}, nil
@@ -483,7 +590,22 @@ func (s *Service) process(peer, remoteHost, peerRole string, r Object) (Object, 
 				return Object{"target": target, "host": a.Host, "port": a.Port}, nil
 			}
 		}
+		// An explicitly configured endpoint also supports NAT clients that
+		// cannot accept the directory registration callback. This supplies
+		// location only: every exit stream still verifies the server's name,
+		// role and current grant. No discovery or relay fallback is involved.
+		peers, err := s.node.ReadStaticPeers()
+		if err != nil {
+			return nil, err
+		}
+		for _, a := range peers {
+			if a.Device == target {
+				return Object{"target": target, "host": a.Host, "port": a.Port}, nil
+			}
+		}
 		return nil, errors.New("TARGET_UNAVAILABLE")
+	case "manage_send", "permission_status_send":
+		return s.sendManagement(r)
 	case "request_send":
 		target, _ := r["target"].(string)
 		grantAction, _ := r["grant_action"].(string)
@@ -503,8 +625,16 @@ func (s *Service) process(peer, remoteHost, peerRole string, r Object) (Object, 
 		}
 		return nil, errors.New("TARGET_UNAVAILABLE")
 	case "requests_list":
+		if _, paged := r["after"]; paged {
+			return s.permissionPage("", "", r), nil
+		}
 		return Object{"grants": s.store.ListGrants("")}, nil
 	case "grant_approve":
+		if server && s.node.Coordinator == s.node.Device {
+			if e := s.reconcileMembershipGrants(); e != nil {
+				return nil, e
+			}
+		}
 		id, _ := r["id"].(string)
 		opID, _ := r["operation_id"].(string)
 		g, err := s.store.Approve(id, s.node.Device, opID)
@@ -521,6 +651,18 @@ func (s *Service) process(peer, remoteHost, peerRole string, r Object) (Object, 
 			return nil, err
 		}
 		return Object{"grant": g}, nil
+	case "grant_renew":
+		id, _ := r["id"].(string)
+		ttl, _ := r["ttl_seconds"].(float64)
+		op, _ := r["operation_id"].(string)
+		if ttl != float64(int(ttl)) {
+			return nil, errors.New("INVALID_ARGUMENT")
+		}
+		g, err := s.store.RenewApproved(id, s.node.Device, int(ttl), op)
+		if err != nil {
+			return nil, err
+		}
+		return Object{"grant": g}, nil
 	case "grant_revoke":
 		id, _ := r["id"].(string)
 		reason, _ := r["reason"].(string)
@@ -530,6 +672,29 @@ func (s *Service) process(peer, remoteHost, peerRole string, r Object) (Object, 
 			return nil, err
 		}
 		return Object{"grant": g}, nil
+	case "transfer_enqueue":
+		target, _ := r["target"].(string)
+		mode, _ := r["path"].(string)
+		raw, _ := r["paths"].([]any)
+		if !ValidDeviceID(target) || target == peer || !slices.Contains([]string{"direct", "auto", "relay"}, mode) {
+			return nil, errors.New("INVALID_ARGUMENT")
+		}
+		var paths []string
+		for _, item := range raw {
+			path, _ := item.(string)
+			if !filepath.IsAbs(path) {
+				return nil, errors.New("INVALID_ARGUMENT")
+			}
+			paths = append(paths, path)
+		}
+		tasks, err := transfer.PrepareBatch(target, mode, paths, limit, true)
+		if err != nil {
+			return nil, transferFileError(err)
+		}
+		if err = transfer.Enqueue(s.node.Home, tasks); err != nil {
+			return nil, transferQueueError(err)
+		}
+		return Object{"status": "pending", "count": len(tasks), "first_task": tasks[0].ID}, nil
 	case "transfer_send", "transfer_put":
 		target, _ := r["target"].(string)
 		srcPath, _ := r["source"].(string)
@@ -539,7 +704,7 @@ func (s *Service) process(peer, remoteHost, peerRole string, r Object) (Object, 
 		if taskID == "" {
 			taskID, _ = r["op"].(string)
 		}
-		return s.sendFileLive(target, srcPath, dstRel, pathMode, taskID)
+		return s.sendFileLive(target, srcPath, dstRel, pathMode, taskID, limit)
 	case "transfer_get":
 		target, _ := r["target"].(string)
 		srcRel, _ := r["source_rel"].(string)
@@ -549,7 +714,15 @@ func (s *Service) process(peer, remoteHost, peerRole string, r Object) (Object, 
 		if taskID == "" {
 			taskID, _ = r["op"].(string)
 		}
-		return s.getFileLive(target, srcRel, dstPath, pathMode, taskID)
+		return s.getFileLive(target, srcRel, dstPath, pathMode, taskID, limit)
+	case "transfer_incoming":
+		s.transferMu.Lock()
+		incoming := make([]transfer.TaskState, 0, len(s.incoming))
+		for _, t := range s.incoming {
+			incoming = append(incoming, t)
+		}
+		s.transferMu.Unlock()
+		return Object{"incoming": incoming}, nil
 	case "transfer_status":
 		list, err := s.onlineTasks()
 		if err != nil {
@@ -737,6 +910,7 @@ func (s *Service) handle(raw net.Conn, stop context.CancelFunc) {
 		return
 	}
 	defer conn.Close()
+	defer s.watchTLS(conn)()
 	cert := conn.ConnectionState().PeerCertificates[0]
 	peer := cert.Subject.CommonName
 	if !ValidDeviceID(peer) || cert.VerifyHostname(peer) != nil || s.node.IsRevoked(cert.Raw) {
@@ -789,7 +963,7 @@ func (s *Service) handle(raw net.Conn, stop context.CancelFunc) {
 			remoteHost = h
 		}
 	}
-	reply, err := s.process(peer, remoteHost, peerRole, req)
+	reply, err := s.processAuthenticated(peer, remoteHost, peerRole, fmt.Sprintf("%x", sha256.Sum256(cert.Raw)), req)
 	if err != nil {
 		errCode := err.Error()
 		if strings.HasPrefix(errCode, "PERSIST_FAILED") {
@@ -803,7 +977,9 @@ func (s *Service) handle(raw net.Conn, stop context.CancelFunc) {
 		reply["operation_id"] = op
 	}
 	_ = conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
-	Send(conn, reply)
+	if sendErr := Send(conn, reply); sendErr == nil && req["action"] != "stop" {
+		finishFrames(conn)
+	}
 	if err == nil && req["action"] == "stop" {
 		stop()
 	}
@@ -825,6 +1001,7 @@ func ServeHostTCP(parent context.Context, n *Node, bindHost string, port int, re
 // ServiceOptions applies to this invocation only. The zero value preserves
 // the existing directory and relay service, with no TCP exit.
 type ServiceOptions struct {
+	PortRange    string
 	TCPExit      TCPPolicy
 	UDPExit      TCPPolicy
 	IPHandler    func(context.Context, string, net.Conn)
@@ -859,6 +1036,11 @@ func ServeHostWithOptions(parent context.Context, n *Node, bindHost string, port
 	if bindHost == "" {
 		bindHost = Host
 	}
+	if options.PortRange != "" {
+		if _, _, e := ParsePortRange(options.PortRange); e != nil || port != 0 {
+			return errors.New("INVALID_PORT_RANGE")
+		}
+	}
 	lock, err := lockNode(filepath.Join(n.Home, "runtime.lock"))
 	if err != nil {
 		return err
@@ -886,8 +1068,11 @@ func ServeHostWithOptions(parent context.Context, n *Node, bindHost string, port
 	if _, err := transfer.RecoverInterruptedTasks(n.Home); err != nil {
 		return fmt.Errorf("PERSIST_FAILED: %w", err)
 	}
-	listener, err := net.Listen("tcp", net.JoinHostPort(bindHost, strconv.Itoa(port)))
+	listener, err := listenWithinRange("tcp", net.JoinHostPort(bindHost, strconv.Itoa(port)), options.PortRange)
 	if err != nil {
+		if options.PortRange != "" {
+			return err
+		}
 		return errors.New("LOCAL_CONFLICT")
 	}
 	defer listener.Close()
@@ -920,6 +1105,11 @@ func ServeHostWithOptions(parent context.Context, n *Node, bindHost string, port
 		store:           store,
 		activeTransfers: map[string]*activeTransfer{},
 	}
+	if n.IsServer() && n.Coordinator == n.Device {
+		if err = s.reconcileMembershipGrants(); err != nil {
+			return err
+		}
+	}
 	path := filepath.Join(n.Home, "runtime.json")
 	if err = Save(path, s.address); err != nil {
 		return err
@@ -928,20 +1118,41 @@ func ServeHostWithOptions(parent context.Context, n *Node, bindHost string, port
 	ready(s.address)
 	var wg sync.WaitGroup
 	var quicErr error
+	if n.IsServer() && n.Coordinator == n.Device {
+		wg.Go(func() {
+			tick := time.NewTicker(time.Second)
+			defer tick.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-tick.C:
+					_ = s.reconcileMembershipGrants()
+				}
+			}
+		})
+	}
 	if quicListener != nil {
 		wg.Go(func() { quicErr = s.serveQUIC(quicListener, stop) })
 	}
 	wg.Go(func() { <-ctx.Done(); listener.Close() })
+	if !s.healthOnly {
+		wg.Go(func() { s.runQueue(ctx) })
+	}
 	wg.Go(func() {
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
+		s.restoreMembership()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				for _, a := range s.servers() {
-					s.register(a)
+				if !s.isolated.Load() {
+					for _, a := range s.servers() {
+						s.register(a)
+					}
+					s.restoreMembership()
 				}
 				if s.node.IsServer() {
 					s.syncCluster()
@@ -1044,9 +1255,25 @@ func (s *Service) callNodeWithTimeout(address Address, request Object, timeout t
 	if host == "" {
 		host = Host
 	}
-	cfg := s.node.Config.Clone()
+	cfg, err := s.node.currentTLSConfig()
+	if err != nil {
+		return nil, err
+	}
 	cfg.ServerName = address.Device
-	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: timeout}, "tcp", net.JoinHostPort(host, strconv.Itoa(address.Port)), cfg)
+	if request["action"] == "member_check" {
+		// Do not recurse into a second membership query for this connection.
+		cfg.VerifyConnection = func(cs tls.ConnectionState) error {
+			if len(cs.PeerCertificates) == 0 || cs.PeerCertificates[0].Subject.CommonName != s.node.Coordinator {
+				return errors.New("IDENTITY_MISMATCH")
+			}
+			return s.node.verifyMember(cs)
+		}
+	}
+	dialer, err := s.node.tcpDialer(host, timeout)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := tls.DialWithDialer(dialer, "tcp", net.JoinHostPort(host, strconv.Itoa(address.Port)), cfg)
 	if err != nil {
 		var certErr *tls.CertificateVerificationError
 		if errors.As(err, &certErr) {
@@ -1072,6 +1299,7 @@ func (s *Service) callNodeWithTimeout(address Address, request Object, timeout t
 	if reply["operation_id"] != msg["operation_id"] || reply["device"] != address.Device || reply["version"] != float64(1) {
 		return nil, errors.New("INCOMPATIBLE")
 	}
+	finishFrames(conn)
 	if code, ok := reply["error"].(string); ok {
 		if strings.HasPrefix(code, "PERSIST_FAILED") {
 			return nil, errors.New("PERSIST_FAILED")

@@ -154,7 +154,7 @@ func serveForwardUDP(parent context.Context, ctrl net.Conn, host string, port in
 			continue
 		}
 		target, e = routing.Normalize(target)
-		if e != nil || !allowed[target] {
+		if e != nil || !forwardPermitted(allowed, target) {
 			st.fail("POLICY_DENIED")
 			st.dropped.Add(1)
 			continue

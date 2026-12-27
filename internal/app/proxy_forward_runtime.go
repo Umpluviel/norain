@@ -15,14 +15,17 @@ import (
 )
 
 type forwardRuntime struct {
-	accountingSample overviewChannel
+	OutboundInterface string         `json:"outbound_interface,omitempty"`
+	Failover          *ExitSelection `json:"failover,omitempty"`
+	accountingSample  overviewChannel
 	proto.ForwardSnapshot
-	Transport string    `json:"transport,omitempty"`
-	Instance  string    `json:"instance"`
-	Updated   time.Time `json:"updated_at"`
-	Listen    string    `json:"listen"`
-	Protocol  string    `json:"remote_protocol"`
-	Endpoint  string    `json:"remote_endpoint"`
+	SystemProxy bool      `json:"system_proxy"`
+	Transport   string    `json:"transport,omitempty"`
+	Instance    string    `json:"instance"`
+	Updated     time.Time `json:"updated_at"`
+	Listen      string    `json:"listen"`
+	Protocol    string    `json:"remote_protocol"`
+	Endpoint    string    `json:"remote_endpoint"`
 }
 
 func readForwardRuntime(path string) (forwardRuntime, error) {
@@ -74,8 +77,9 @@ func (p forwardPlan) serve(parent context.Context, ready func(string)) (Result, 
 			return nil, err
 		}
 	}
-	st := forwardRuntime{Transport: p.options.Transport, Instance: nrp.ID(), Protocol: p.options.RemoteProtocol, Endpoint: p.options.RemoteEndpoint}
+	st := forwardRuntime{OutboundInterface: p.outboundInterface, SystemProxy: p.systemProxy, Transport: p.options.Transport, Instance: nrp.ID(), Protocol: p.options.RemoteProtocol, Endpoint: p.options.RemoteEndpoint}
 	publish := func() error {
+		st.Failover = p.pair.snapshot()
 		st.ForwardSnapshot = p.options.Stats.Snapshot()
 		st.Updated = time.Now().UTC()
 		return nrp.Save(path, st)
@@ -90,7 +94,7 @@ func (p forwardPlan) serve(parent context.Context, ready func(string)) (Result, 
 	err := proto.ServeForward(ctx, p.options, func(addr string) {
 		st.Listen = addr
 		if p.systemProxy {
-			restore, startErr = platform.EnableProxy(addr)
+			restore, startErr = platform.EnableProxy(addr, cancel)
 			if startErr != nil {
 				cancel()
 				return
@@ -131,7 +135,9 @@ func (p forwardPlan) serve(parent context.Context, ready func(string)) (Result, 
 	})
 	cancel()
 	if restore != nil {
-		err = errors.Join(err, restore())
+		if cleanup := restore(); cleanup != nil {
+			err = errors.Join(cleanup, err)
+		}
 	}
 	if done != nil {
 		err = errors.Join(err, <-done)
@@ -141,5 +147,5 @@ func (p forwardPlan) serve(parent context.Context, ready func(string)) (Result, 
 			err = errors.Join(err, os.Remove(path))
 		}
 	}
-	return Result{"state": "stopped", "transport": st.Transport, "listen": st.Listen, "remote_endpoint": st.Endpoint, "stats": p.options.Stats.Snapshot()}, errors.Join(err, startErr)
+	return Result{"state": "stopped", "failover": p.pair.snapshot(), "transport": st.Transport, "listen": st.Listen, "remote_endpoint": st.Endpoint, "stats": p.options.Stats.Snapshot()}, errors.Join(err, startErr)
 }

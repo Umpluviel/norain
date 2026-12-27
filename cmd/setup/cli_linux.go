@@ -121,6 +121,9 @@ func (in installer) runSetup(dir string, args []string) error {
 			return err
 		}
 		if !yes {
+			if upgradeFiles(st.SetupVersion) != nil {
+				fmt.Fprintln(os.Stderr, "将校验并升级已登记的 "+st.SetupVersion+" 组件。更改失败时自动回退。")
+			}
 			fmt.Fprintln(os.Stderr, "安装组件 ", strings.Join(selected, "、"))
 			if opt.startup {
 				fmt.Fprintln(os.Stderr, "登录图形桌面后将自动打开 Norain 控制台。")

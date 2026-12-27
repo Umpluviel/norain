@@ -33,7 +33,7 @@ func (s *Service) handleTCPConnect(c exitConn, peer, role string, req Object, tr
 		return
 	}
 	client := e.clients[peer]
-	if client == nil || !client.allow[target] {
+	if !client.permits(target) {
 		fail("POLICY_DENIED")
 		return
 	}

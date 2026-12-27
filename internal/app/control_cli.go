@@ -14,6 +14,7 @@ import (
 	"norain.local/norain/internal/gui"
 	"norain.local/norain/internal/nrp"
 	"norain.local/norain/internal/platform"
+	"norain.local/norain/internal/transfer"
 )
 
 func runConfigMutate(words []string, opts map[string]string, flags map[string]bool) (Result, error) {
@@ -249,7 +250,7 @@ func runClientControl(role string, words []string, opts map[string]string, flags
 		if flags["--dry-run"] {
 			return Result{"applied": false, "action": "requests_list", "network_io": false}, nil
 		}
-		return callLocalNode(role, opts, nrp.Object{"action": "requests_list"})
+		return managementPages(role, opts, nrp.Object{"action": "requests_list"}, "grants")
 	}
 	// client approve|deny|revoke <ID>
 	if len(words) == 3 && (words[1] == "approve" || words[1] == "deny" || words[1] == "revoke") {
@@ -290,18 +291,55 @@ func runLiveTransfer(role string, words []string, opts map[string]string, flags 
 	if words[1] == "send" && len(words) == 4 && opts["--dest-root"] != "" {
 		return runTransferSend(role, words[2], words[3], opts, flags)
 	}
-	if len(words) != 5 {
+	if len(words) != 5 && words[1] != "queue" {
 		return nil, errors.New("INVALID_ARGUMENT")
+	}
+	limit := 0
+	if raw := opts["--limit-mbps"]; raw != "" {
+		v, e := strconv.Atoi(raw)
+		if e != nil || v < 1 || v > 100000 || strconv.Itoa(v) != raw {
+			return nil, errors.New("INVALID_ARGUMENT")
+		}
+		limit = v
 	}
 	target := words[2]
 	pathMode := opts["--path"]
 	if pathMode == "" {
 		pathMode = "auto"
 	}
+	if words[1] == "queue" {
+		if !nrp.ValidDeviceID(target) || len(words) < 4 || opts["--op"] != "" || opts["--dest-root"] != "" || pathMode != "auto" && pathMode != "direct" && pathMode != "relay" {
+			return nil, errors.New("INVALID_ARGUMENT")
+		}
+		paths := make([]string, 0, len(words)-3)
+		for _, name := range words[3:] {
+			if name == "" {
+				return nil, errors.New("INVALID_ARGUMENT")
+			}
+			path, e := filepath.Abs(name)
+			if e != nil {
+				return nil, e
+			}
+			paths = append(paths, path)
+		}
+		if flags["--dry-run"] {
+			tasks, e := transfer.PrepareBatch(target, pathMode, paths, limit, false)
+			if e != nil {
+				return nil, e
+			}
+			var total int64
+			for _, task := range tasks {
+				total += task.TotalBytes
+			}
+			return Result{"action": "transfer_enqueue", "target": target, "count": len(tasks), "bytes": total, "limit_mbps": limit, "network_io": false, "applied": false}, nil
+		}
+		return callLocalNode(role, opts, nrp.Object{"action": "transfer_enqueue", "target": target, "paths": paths, "path": pathMode, "limit_mbps": limit})
+	}
 	if flags["--dry-run"] {
 		return Result{
 			"applied":    false,
 			"action":     "transfer_" + words[1],
+			"limit_mbps": limit,
 			"target":     target,
 			"path":       pathMode,
 			"network_io": false,
@@ -310,6 +348,7 @@ func runLiveTransfer(role string, words []string, opts map[string]string, flags 
 	if words[1] == "send" {
 		req := nrp.Object{
 			"action":     "transfer_send",
+			"limit_mbps": limit,
 			"target":     target,
 			"source":     words[3],
 			"target_rel": words[4],
@@ -324,6 +363,7 @@ func runLiveTransfer(role string, words []string, opts map[string]string, flags 
 	if words[1] == "get" {
 		req := nrp.Object{
 			"action":     "transfer_get",
+			"limit_mbps": limit,
 			"target":     target,
 			"source_rel": words[3],
 			"dest":       words[4],

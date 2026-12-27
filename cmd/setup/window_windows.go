@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"norain.local/norain/internal/version"
 )
 
 func runSetup(dir string, args []string) error {
@@ -30,7 +32,7 @@ func runSetup(dir string, args []string) error {
 		w.edit(dir, 28, 122, 564, true)
 		w.section("安装组件", 28, 170, 564)
 		titles := map[string]string{
-			"norain.exe":        "客户端",
+			"norain.exe":        "客户端和桌面",
 			"norain-server.exe": "服务端",
 			"norains.exe":       "双角色版",
 		}
@@ -65,7 +67,7 @@ func runSetup(dir string, args []string) error {
 			}
 			pathBox.enable(ready && (!st.pathPresent || st.PathAdded))
 			startBox.enable(ready && st.startupErr == nil)
-			settings.enable(ready && installed && st.SetupVersion != "")
+			settings.enable(ready && installed && st.SetupVersion == version.Current)
 			uninstall.enable(ready && installed)
 			install.enable(ready && len(selection()) > 0)
 			closeButton.enable(!w.busy)
@@ -100,6 +102,10 @@ func runSetup(dir string, args []string) error {
 			install.set("安装")
 			if installed {
 				install.set("应用更改")
+				if upgradeFiles(st.SetupVersion) != nil {
+					install.set("升级")
+					hint.set("将校验并升级已登记的 " + st.SetupVersion + " 组件。更改失败时自动回退。")
+				}
 			}
 			enable(true)
 		}

@@ -93,6 +93,28 @@ func runTransferQueueCmd(role string, words []string, opts map[string]string, fl
 		home = filepath.Join(".lab", role)
 	}
 	verb := words[1]
+	if verb == "inbox" {
+		if flags["--dry-run"] {
+			return Result{"network_io": false, "applied": false}, nil
+		}
+		receipts, e := transfer.ListReceipts(home)
+		if e != nil {
+			return nil, e
+		}
+		out := Result{"receipts": receipts, "network_io": flags["--live"]}
+		if flags["--live"] {
+			n, addr, e := loopbackStatusNode(role, home)
+			if e != nil {
+				return nil, e
+			}
+			r, e := nrp.Call(n, addr, nrp.Object{"action": "transfer_incoming"})
+			if e != nil {
+				return nil, e
+			}
+			out["incoming"] = r["incoming"]
+		}
+		return out, nil
+	}
 	if verb == "status" {
 		if flags["--live"] {
 			if flags["--dry-run"] {

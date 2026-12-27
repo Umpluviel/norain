@@ -57,12 +57,17 @@ func ValidDeviceID(id string) bool {
 }
 
 type IssuedDevice struct {
-	Device      string    `json:"device"`
-	Role        string    `json:"role"`
-	Serial      int64     `json:"serial"`
-	Fingerprint string    `json:"fingerprint"`
-	IssuedAt    time.Time `json:"issued_at"`
-	RotatedAt   time.Time `json:"rotated_at,omitempty"`
+	DisplayName string     `json:"display_name,omitempty"`
+	Note        string     `json:"note,omitempty"`
+	RemovedAt   *time.Time `json:"removed_at,omitempty"`
+	ReplacedBy  string     `json:"replaced_by,omitempty"`
+	Replaces    string     `json:"replaces,omitempty"`
+	Device      string     `json:"device"`
+	Role        string     `json:"role"`
+	Serial      int64      `json:"serial"`
+	Fingerprint string     `json:"fingerprint"`
+	IssuedAt    time.Time  `json:"issued_at"`
+	RotatedAt   time.Time  `json:"rotated_at,omitempty"`
 }
 
 type CAState struct {
@@ -194,9 +199,20 @@ func IssueDeviceWithRole(caDir, home, deviceID, role string, hosts []string, val
 	if validDays <= 0 || validDays > 365 {
 		validDays = 30
 	}
+	lock, err := lockNode(filepath.Join(caDir, "issue.lock"))
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
 	st, caCert, caKey, caPEM, err := loadCA(caDir)
 	if err != nil {
 		return nil, err
+	}
+	// Existing identities may be renewed only through RotateKey, never reissued by name.
+	for id := range st.Devices {
+		if strings.EqualFold(id, deviceID) {
+			return nil, errors.New("ALREADY_EXISTS")
+		}
 	}
 	if err := os.MkdirAll(filepath.Join(home, "files"), 0700); err != nil {
 		return nil, err
@@ -233,6 +249,11 @@ func RotateKey(caDir, home string, hosts []string, validDays int, revokeOld bool
 	if err != nil {
 		return nil, err
 	}
+	lock, err := lockNode(filepath.Join(caDir, "issue.lock"))
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
 	oldFP := node.Fingerprint
 	if validDays <= 0 || validDays > 365 {
 		validDays = 30
@@ -245,7 +266,7 @@ func RotateKey(caDir, home string, hosts []string, validDays int, revokeOld bool
 		return nil, errors.New("IDENTITY_MISMATCH")
 	}
 	role := node.RoleName()
-	if rec, ok := st.Devices[node.Device]; ok && rec.Role != "" && rec.Role != role {
+	if rec, ok := st.Devices[node.Device]; !ok || rec.RemovedAt != nil || rec.Fingerprint != node.Fingerprint || rec.Role != "" && rec.Role != role {
 		return nil, errors.New("IDENTITY_MISMATCH")
 	}
 	oldSettings, hasSettings, err := node.readSettingsForMigration()
@@ -307,7 +328,9 @@ func RotateKey(caDir, home string, hosts []string, validDays int, revokeOld bool
 	if prev, ok := st.Devices[node.Device]; ok && !prev.IssuedAt.IsZero() {
 		issuedAt = prev.IssuedAt
 	}
+	previous := st.Devices[node.Device]
 	st.Devices[node.Device] = IssuedDevice{
+		DisplayName: previous.DisplayName, Note: previous.Note, Replaces: previous.Replaces,
 		Device:      node.Device,
 		Role:        role,
 		Serial:      serial,
@@ -366,6 +389,9 @@ func writeLeafIdentity(home, network, deviceID, role string, serial int64, hosts
 	if err != nil {
 		return "", err
 	}
+	return installLeaf(home, network, deviceID, role, priv, leaf, caPEM)
+}
+func installLeaf(home, network, deviceID, role string, priv *ecdsa.PrivateKey, leaf, caPEM []byte) (string, error) {
 	secret, err := x509.MarshalPKCS8PrivateKey(priv)
 	if err != nil {
 		return "", err
@@ -387,7 +413,14 @@ func writeLeafIdentity(home, network, deviceID, role string, serial int64, hosts
 	if err := writeFileAtomic(filepath.Join(home, "ca.crt"), caPEM, 0600); err != nil {
 		return "", err
 	}
-	if err := Save(filepath.Join(home, "identity.json"), Identity{Network: network, Device: deviceID, Role: role}); err != nil {
+	id := Identity{Network: network, Device: deviceID, Role: role}
+	if _, e := os.Stat(filepath.Join(home, "authority", "ca.json")); e == nil && role == "server" {
+		id.Coordinator = deviceID
+	}
+	if m, e := joinedCoordinator(home, network); e == nil && role == "client" {
+		id.Coordinator = m
+	}
+	if err := Save(filepath.Join(home, "identity.json"), id); err != nil {
 		return "", err
 	}
 	reloaded, err := Load(home)

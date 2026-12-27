@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"path/filepath"
+	"strings"
 	"unicode/utf16"
 	"unsafe"
 
@@ -46,4 +47,24 @@ func (w *window) pick(identity bool) string {
 		return filepath.Dir(path)
 	}
 	return path
+}
+
+func (w *window) pickFiles() []string {
+	filter := utf16.Encode([]rune("全部文件\x00*.*\x00\x00"))
+	buf := make([]uint16, 65536)
+	dialog := openFileName{owner: w.hwnd, filter: &filter[0], index: 1, file: &buf[0], maxFile: uint32(len(buf)), title: wide("选择发送的文件，可多选"), flags: 0x80000 | 0x1000 | 0x800 | 0x200 | 0x8 | 0x4}
+	dialog.size = uint32(unsafe.Sizeof(dialog))
+	ok, _, _ := windows.NewLazySystemDLL("comdlg32.dll").NewProc("GetOpenFileNameW").Call(uintptr(unsafe.Pointer(&dialog)))
+	if ok == 0 {
+		return nil
+	}
+	items := strings.Split(strings.TrimRight(string(utf16.Decode(buf)), "\x00"), "\x00")
+	if len(items) == 1 {
+		return items
+	}
+	var paths []string
+	for _, s := range items[1:] {
+		paths = append(paths, filepath.Join(items[0], s))
+	}
+	return paths
 }

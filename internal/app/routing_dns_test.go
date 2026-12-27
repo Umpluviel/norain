@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -31,7 +32,7 @@ type routeDNS struct {
 	queries, lookups, dropped, timeouts atomic.Int32
 }
 
-func newRouteDNS(t *testing.T, exit bool) *routeDNS {
+func newRouteDNS(t *testing.T, exit bool, additionalNames ...string) *routeDNS {
 	t.Helper()
 	sock, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
@@ -64,7 +65,7 @@ func newRouteDNS(t *testing.T, exit bool) *routeDNS {
 			}
 			end := 13 + int(q[12])
 			name := strings.ToLower(string(q[13:end]))
-			if string(q[end:end+6]) != "\x04test\x00" || (exit && name != "nrp-route" && name != "nrp-timeout" && name != "nrp-wrong") || (!exit && name != "client-route") {
+			if string(q[end:end+6]) != "\x04test\x00" || !slices.Contains(additionalNames, name) && ((exit && name != "nrp-route" && name != "nrp-timeout" && name != "nrp-wrong") || (!exit && name != "client-route")) {
 				t.Errorf("unexpected DNS question at exit=%v: %s", exit, name)
 				continue
 			}

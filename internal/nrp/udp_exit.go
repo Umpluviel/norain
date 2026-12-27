@@ -29,7 +29,7 @@ func (s *Service) handlePackets(m *muxSession, st *quic.Stream, peer string, req
 	var client *tcpClientPolicy
 	switch action {
 	case "udp_connect":
-		if e == nil || e.clients[peer] == nil || !e.clients[peer].allow[target] {
+		if e == nil || !e.clients[peer].permits(target) {
 			fail("POLICY_DENIED")
 			return
 		}

@@ -51,6 +51,20 @@ const helpZH = version.Product + ` · 跨平台安全网络工具（客户端 / 
 
 5. 身份、CA、信任与密钥轮换
   lab init --home DIR --yes    初始化 48 小时隔离实验身份（S1/S2/C1/C2/C3）
+  config migrate [--input cfg.toml] --dry-run | config migrate [--input cfg.toml] --out NEW.toml --yes
+  proxy forward --profile FILE --pass-env NAME [--ca FILE] [--listen 127.0.0.1:PORT] [--system-proxy --yes]
+  route explain HOST:PORT --profile FILE
+  network create DEVICE --home NEW_DIR --yes  (server)
+  network invite DEVICE --home DIR --listen IP:PORT --endpoint SERVER@HOST:NRP_PORT --out FILE [--ttl SECONDS] --yes
+  network members --home DIR [--live] [--json]
+  network permissions TARGET --home DIR
+  client HUB request manage_members|manage_tcp|manage_udp|manage_tunnel|manage_speedtest --ttl SECONDS --home DIR
+  network manage HUB members [rename|remove DEVICE --fingerprint SHA256 [--name NAME] (--dry-run|--yes)] --home DIR
+  network manage HUB tcp|udp|tunnel|speedtest [approve|deny|revoke GRANT_ID (--dry-run|--yes)] --home DIR
+  network annotate DEVICE --home DIR [--name LABEL] [--note TEXT | --clear-note] [--dry-run | --fingerprint SHA256 --yes]
+  network remove DEVICE --home DIR [--dry-run | --fingerprint SHA256 --yes]
+  network reinvite RETIRED_ID --home DIR --listen IP:PORT --endpoint SERVER@HOST:NRP_PORT --out FILE [--ttl SECONDS] [--dry-run | --yes]
+  network join --home NEW_DIR --input FILE --yes  (client)
   ca init --ca-dir DIR         创建持久化生产 CA
   ca issue DEVICE --ca-dir DIR [--home DIR] [--allow IP,DOMAIN]
                                签发自定义设备证书
@@ -59,7 +73,7 @@ const helpZH = version.Product + ` · 跨平台安全网络工具（客户端 / 
   identity show | trust list | trust revoke FP | security status
 
 6. 节点运行、组网、多 S 调度与唯一管理员 R
-  start [--host IP] [--port PORT] [--tcp-exit FILE] [--udp-exit FILE] [--transport tcp|quic|udp|auto] [--no-relay] | status | stop
+  start [--host IP] [--port PORT] [--port-range MIN:MAX] [--bind-interface NAME] [--tcp-exit FILE] [--udp-exit FILE] [--transport tcp|quic|udp|auto] [--no-relay] | status | stop
                                服务端可用 JSON 白名单启用 TCP 出口，另需批准客户端的 tcp_connect 请求
                                --transport udp 与 quic 强制使用 QUIC，控制面仍使用 TCP。应用 UDP 另需 --udp、--udp-exit 及 udp_connect 授权，不回退 TCP
                                --no-relay 只禁用本服务端的设备间中继，保留目录和获准直连出口
@@ -69,8 +83,10 @@ const helpZH = version.Product + ` · 跨平台安全网络工具（客户端 / 
 
 7. 按次授权、双向传输、原生 NAS、远程协助与内置 SSH-2.0 / SFTP / NLAN
   client TARGET request ACTION [--ttl N] | client requests | client approve|deny|revoke ID
-  transfer send TARGET SRC DST_REL [--path auto|direct|relay]
-  transfer get  TARGET SRC_REL DST [--path auto|direct|relay]
+  transfer queue TARGET FILE_OR_DIR [...] [--limit-mbps N] [--path auto|direct|relay]
+  transfer inbox [--home DIR] [--live]
+  transfer send TARGET SRC DST_REL [--limit-mbps N] [--path auto|direct|relay]
+  transfer get  TARGET SRC_REL DST [--limit-mbps N] [--path auto|direct|relay]
   transfer status [--home DIR] [--live] [--dry-run]
                                默认离线读取持久化快照，--live 只查询本机回环节点，--dry-run 不发起连接
   transfer pause|resume|cancel|query TASK_ID [--home DIR]
@@ -85,7 +101,8 @@ const helpZH = version.Product + ` · 跨平台安全网络工具（客户端 / 
   protocol list | protocol info NAME | protocol capabilities NAME
   protocol import --format url|mihomo|toml --input FILE|STR
   protocol export --protocol http|https|socks5|tcp --format url|mihomo|toml|standalone --endpoint HOST:PORT [--out PATH]
-  proxy forward --protocol nrp --endpoint DEVICE[,DEVICE] --allow HOST:PORT[,HOST:PORT] [--transport tcp|quic|udp|auto] [--udp] [--config FILE] [--listen 127.0.0.1:PORT] [--home DIR]
+  proxy forward --protocol nrp --endpoint DEVICE --allow TARGETS --on-failure backup --backup-exit DEVICE [--backup-home DIR] [--fail-after SEC] [--recover-after SEC]
+  proxy forward --protocol nrp --endpoint DEVICE[,DEVICE] --allow public|HOST:PORT[,HOST:PORT] [--system-proxy --yes] [--transport tcp|quic|udp|auto] [--udp] [--config FILE] [--bind-interface NAME] [--listen 127.0.0.1:PORT] [--home DIR]
   proxy serve --protocol http|https|socks5|tcp --allow HOST:PORT [--listen ADDR] [--udp]
   proxy test  --protocol http|https|socks5|tcp --endpoint HOST:PORT [--target HOST:PORT] [--ca FILE] [--udp]
   proxy status | engines | route explain TARGET [--config FILE]
@@ -95,7 +112,7 @@ const helpZH = version.Product + ` · 跨平台安全网络工具（客户端 / 
   [Linux] MODE=lan|split|global  [serve] IPv4 /32, IPv6 /128
   [Windows] MODE=lan|split  NAME=norain-INSTANCE  --apply requires --dedicated and (run/serve only) --wintun FILE --sha256 HEX
   tun plan --name NAME (--addresses IP/PREFIX[,IP/PREFIX] | --pool CIDR[,CIDR] --peer NAME) --mode lan|split|global [--routes CIDR,...] [--dns IP,...] [--mtu 1280-9000] [--dry-run]
-  dns lookup --config FILE --name DOMAIN [--network ip|ip4|ip6] | dns decide --config FILE --target HOST:PORT
+  dns lookup --config FILE --name DOMAIN [--network ip|ip4|ip6] | dns decide --config FILE --target HOST:PORT [--application LABEL]
   dns update --config FILE --candidate FILE | dns rollback --config FILE
   dns import --config FILE --dataset geoip:LABEL|geosite:LABEL --source FILE --sha256 HEX
   hy2 serve|forward --config FILE [--home DIR] [--dry-run]
@@ -169,6 +186,20 @@ Global Flags (supported by all commands):
 
 5. Identity, Persistent CA, Trust & Key Rotation
   lab init --home DIR --yes    Initialize 48h isolated lab identities (S1/S2/C1/C2/C3)
+  config migrate [--input cfg.toml] --dry-run | config migrate [--input cfg.toml] --out NEW.toml --yes
+  proxy forward --profile FILE --pass-env NAME [--ca FILE] [--listen 127.0.0.1:PORT] [--system-proxy --yes]
+  route explain HOST:PORT --profile FILE
+  network create DEVICE --home NEW_DIR --yes  (server)
+  network invite DEVICE --home DIR --listen IP:PORT --endpoint SERVER@HOST:NRP_PORT --out FILE [--ttl SECONDS] --yes
+  network members --home DIR [--live] [--json]
+  network permissions TARGET --home DIR
+  client HUB request manage_members|manage_tcp|manage_udp|manage_tunnel|manage_speedtest --ttl SECONDS --home DIR
+  network manage HUB members [rename|remove DEVICE --fingerprint SHA256 [--name NAME] (--dry-run|--yes)] --home DIR
+  network manage HUB tcp|udp|tunnel|speedtest [approve|deny|revoke GRANT_ID (--dry-run|--yes)] --home DIR
+  network annotate DEVICE --home DIR [--name LABEL] [--note TEXT | --clear-note] [--dry-run | --fingerprint SHA256 --yes]
+  network remove DEVICE --home DIR [--dry-run | --fingerprint SHA256 --yes]
+  network reinvite RETIRED_ID --home DIR --listen IP:PORT --endpoint SERVER@HOST:NRP_PORT --out FILE [--ttl SECONDS] [--dry-run | --yes]
+  network join --home NEW_DIR --input FILE --yes  (client)
   ca init --ca-dir DIR         Create a persistent production CA
   ca issue DEVICE --ca-dir DIR [--home DIR] [--allow IP,DOMAIN]
                                Issue certificate for any custom device ID and SANs
@@ -177,7 +208,7 @@ Global Flags (supported by all commands):
   identity show | trust list | trust revoke FP | security status
 
 6. Node Runtime, Mesh, Multi-S Scheduling & Unique Admin R
-  start [--host IP] [--port PORT] [--tcp-exit FILE] [--udp-exit FILE] [--transport tcp|quic|udp|auto] [--no-relay] | status | stop
+  start [--host IP] [--port PORT] [--port-range MIN:MAX] [--bind-interface NAME] [--tcp-exit FILE] [--udp-exit FILE] [--transport tcp|quic|udp|auto] [--no-relay] | status | stop
                                Server TCP exit requires a JSON allow list and an approved tcp_connect grant
                                --transport udp or quic forces QUIC. UDP applications also require --udp, --udp-exit and udp_connect. No UDP fallback
                                --no-relay disables peer relay on this server, retaining directory and authorized TCP exit
@@ -187,8 +218,10 @@ Global Flags (supported by all commands):
 
 7. Per-Action Grants, Bidirectional Transfer, Native NAS, Remote & Built-in SSH-2.0 / SFTP / NLAN
   client TARGET request ACTION [--ttl N] | client requests | client approve|deny|revoke ID
-  transfer send TARGET SRC DST_REL [--path auto|direct|relay]
-  transfer get  TARGET SRC_REL DST [--path auto|direct|relay]
+  transfer queue TARGET FILE_OR_DIR [...] [--limit-mbps N] [--path auto|direct|relay]
+  transfer inbox [--home DIR] [--live]
+  transfer send TARGET SRC DST_REL [--limit-mbps N] [--path auto|direct|relay]
+  transfer get  TARGET SRC_REL DST [--limit-mbps N] [--path auto|direct|relay]
   transfer status [--home DIR] [--live] [--dry-run]
                                Read the persisted snapshot offline. --live queries only the loopback node. --dry-run never connects.
   transfer pause|resume|cancel|query TASK_ID [--home DIR]
@@ -203,7 +236,8 @@ Global Flags (supported by all commands):
   protocol list | protocol info NAME | protocol capabilities NAME
   protocol import --format url|mihomo|toml --input FILE|STR
   protocol export --protocol http|https|socks5|tcp --format url|mihomo|toml|standalone --endpoint HOST:PORT [--out PATH]
-  proxy forward --protocol nrp --endpoint DEVICE[,DEVICE] --allow HOST:PORT[,HOST:PORT] [--transport tcp|quic|udp|auto] [--udp] [--config FILE] [--listen 127.0.0.1:PORT] [--home DIR]
+  proxy forward --protocol nrp --endpoint DEVICE --allow TARGETS --on-failure backup --backup-exit DEVICE [--backup-home DIR] [--fail-after SEC] [--recover-after SEC]
+  proxy forward --protocol nrp --endpoint DEVICE[,DEVICE] --allow public|HOST:PORT[,HOST:PORT] [--system-proxy --yes] [--transport tcp|quic|udp|auto] [--udp] [--config FILE] [--bind-interface NAME] [--listen 127.0.0.1:PORT] [--home DIR]
   proxy serve --protocol http|https|socks5|tcp --allow HOST:PORT [--listen ADDR] [--udp]
   proxy test  --protocol http|https|socks5|tcp --endpoint HOST:PORT [--target HOST:PORT] [--ca FILE] [--udp]
   proxy status | engines | route explain TARGET [--config FILE]
@@ -213,7 +247,7 @@ Global Flags (supported by all commands):
   [Linux] MODE=lan|split|global  [serve] IPv4 /32, IPv6 /128
   [Windows] MODE=lan|split  NAME=norain-INSTANCE  --apply requires --dedicated and (run/serve only) --wintun FILE --sha256 HEX
   tun plan --name NAME (--addresses IP/PREFIX[,IP/PREFIX] | --pool CIDR[,CIDR] --peer NAME) --mode lan|split|global [--routes CIDR,...] [--dns IP,...] [--mtu 1280-9000] [--dry-run]
-  dns lookup --config FILE --name DOMAIN [--network ip|ip4|ip6] | dns decide --config FILE --target HOST:PORT
+  dns lookup --config FILE --name DOMAIN [--network ip|ip4|ip6] | dns decide --config FILE --target HOST:PORT [--application LABEL]
   dns update --config FILE --candidate FILE | dns rollback --config FILE
   dns import --config FILE --dataset geoip:LABEL|geosite:LABEL --source FILE --sha256 HEX
   hy2 serve|forward --config FILE [--home DIR] [--dry-run]

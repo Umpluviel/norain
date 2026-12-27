@@ -24,13 +24,27 @@ import (
 var matrix []byte
 
 const Version = version.Current
-const help = version.Product + ` · 全量候选 / Release Candidate
+const help = version.Product + ` · 开发预览 / Development Preview
   version | commands | help | gui [--port PORT] [--no-open]
   module list | module enable NAME | module disable NAME   [--home DIR]
   signal send TARGET|self NAME [--payload STR] [--path auto|direct|relay] | signal list | signal clear   [--home DIR]
   scan lan --cidr CIDR [--ports LIST] [--allow-public] --yes | scan ports HOST [--ports LIST] [--allow-public] --yes   [--home DIR]
   install [--mode offline|online] [--url HTTPS_URL --sha256 HEX] [--dir DIR] [--no-env] [--autostart] | uninstall [--dir DIR] [--no-env]
   autostart enable|disable|status [--dir DIR] [--home DIR]
+  config migrate [--input cfg.toml] --dry-run | config migrate [--input cfg.toml] --out NEW.toml --yes
+  proxy forward --profile FILE --pass-env NAME [--ca FILE] [--listen 127.0.0.1:PORT] [--system-proxy --yes]
+  route explain HOST:PORT --profile FILE
+  network create DEVICE --home NEW_DIR --yes  (server)
+  network invite DEVICE --home DIR --listen IP:PORT --endpoint SERVER@HOST:NRP_PORT --out FILE [--ttl SECONDS] --yes
+  network members --home DIR [--live] [--json]
+  network permissions TARGET --home DIR
+  client HUB request manage_members|manage_tcp|manage_udp|manage_tunnel|manage_speedtest --ttl SECONDS --home DIR
+  network manage HUB members [rename|remove DEVICE --fingerprint SHA256 [--name NAME] (--dry-run|--yes)] --home DIR
+  network manage HUB tcp|udp|tunnel|speedtest [approve|deny|revoke GRANT_ID (--dry-run|--yes)] --home DIR
+  network annotate DEVICE --home DIR [--name LABEL] [--note TEXT | --clear-note] [--dry-run | --fingerprint SHA256 --yes]
+  network remove DEVICE --home DIR [--dry-run | --fingerprint SHA256 --yes]
+  network reinvite RETIRED_ID --home DIR --listen IP:PORT --endpoint SERVER@HOST:NRP_PORT --out FILE [--ttl SECONDS] [--dry-run | --yes]
+  network join --home NEW_DIR --input FILE --yes  (client)
   ca init --ca-dir DIR | ca issue DEVICE --ca-dir DIR [--home DIR] | key rotate --ca-dir DIR [--home DIR]
   admin status | admin claim --token T | admin handover DEVICE [--token T]   [--home DIR]
   tun run --home DIR --name NAME --endpoint DEVICE --addresses IP/PREFIX,... --mode MODE --allowed-ips CIDR,... [--routes CIDR,...] [--dns IP,...] [--mtu N] [--apply | --dry-run]
@@ -39,7 +53,7 @@ const help = version.Product + ` · 全量候选 / Release Candidate
   [Linux] MODE=lan|split|global  [serve] IPv4 /32, IPv6 /128
   [Windows] MODE=lan|split  NAME=norain-INSTANCE  --apply requires --dedicated and (run/serve only) --wintun FILE --sha256 HEX
   tun plan --name NAME (--addresses IP/PREFIX[,IP/PREFIX] | --pool CIDR[,CIDR] --peer NAME) --mode lan|split|global [--routes CIDR,...] [--dns IP,...] [--mtu 1280-9000] [--dry-run]
-  dns lookup --config FILE --name DOMAIN [--network ip|ip4|ip6] | dns decide --config FILE --target HOST:PORT
+  dns lookup --config FILE --name DOMAIN [--network ip|ip4|ip6] | dns decide --config FILE --target HOST:PORT [--application LABEL]
   dns update --config FILE --candidate FILE | dns rollback --config FILE
   dns import --config FILE --dataset geoip:LABEL|geosite:LABEL --source FILE --sha256 HEX
   hy2 serve|forward --config FILE [--home DIR] [--dry-run]
@@ -56,21 +70,24 @@ const help = version.Product + ` · 全量候选 / Release Candidate
   protocol list | protocol info NAME | protocol capabilities NAME
   protocol import --format url|mihomo|toml --input FILE|STR
   protocol export --protocol http|https|socks5|tcp --format url|mihomo|toml|standalone --endpoint HOST:PORT [--out PATH]
-  proxy forward --protocol nrp --endpoint DEVICE[,DEVICE] --allow HOST:PORT[,HOST:PORT] [--transport tcp|quic|udp|auto] [--udp] [--config FILE] [--listen 127.0.0.1:PORT] [--home DIR]
+  proxy forward --protocol nrp --endpoint DEVICE --allow TARGETS --on-failure backup --backup-exit DEVICE [--backup-home DIR] [--fail-after SEC] [--recover-after SEC]
+  proxy forward --protocol nrp --endpoint DEVICE[,DEVICE] --allow public|HOST:PORT[,HOST:PORT] [--system-proxy --yes] [--transport tcp|quic|udp|auto] [--udp] [--config FILE] [--bind-interface NAME] [--listen 127.0.0.1:PORT] [--home DIR]
   proxy serve --protocol http|https|socks5|tcp --allow HOST:PORT [--listen 127.0.0.1:PORT] [--udp] [--home DIR]
   proxy test --protocol http|https|socks5|tcp --endpoint HOST:PORT [--target HOST:PORT] [--ca FILE] [--udp]
   proxy status [--home DIR] | monitor status [--home DIR] | block status|enable|disable [--home DIR] | logs [--home DIR]
   monitor overview [--home DIR] [--dry-run] [--accounting both|client|exit]
   --accounting 仅选择显示来源。客户端与出口分别按成功写入统计，不保证应用收到，撤权立即中断，不扣固定值。
-  route explain TARGET [--config FILE] | debug TARGET [--home DIR]
+  route explain TARGET [--config FILE] [--application LABEL] | debug TARGET [--home DIR]
   speedtest TARGET [--profile latency|quick|standard] [--direction upload|download|both] [--limit-mbps N]
   remote check TARGET [--home DIR] | ssh keygen [--home DIR] | ssh serve --carrier tcp|tls|nlan --listen ADDR --user U --pass P [--psk K] [--enable] | ssh exec ADDR CMD --carrier tcp|tls|nlan|nrp|http|https|socks5 --user U --pass P --host-fp FP
   client TARGET request ACTION [--ttl N] | client requests | client approve|deny|revoke ID   [--home DIR]
-  transfer send TARGET SRC DST_REL [--path auto|direct|relay] | transfer get TARGET SRC_REL DST
+  transfer send TARGET SRC DST_REL [--path auto|direct|relay] | transfer get TARGET SRC_REL DST   [--limit-mbps N]
+  transfer queue TARGET FILE_OR_DIR [...] [--limit-mbps N] [--path auto|direct|relay]
+  transfer inbox [--live] [--home DIR]
   transfer status [--live] [--home DIR] [--dry-run] | transfer pause|resume|cancel|query TASK_ID [--home DIR]
   token status | token serve --enable [--listen 127.0.0.1:PORT] [--quota N]
   lab init --home DIR --yes | identity show | trust list | trust revoke FP | security status   [--home DIR]
-  start [--port PORT] [--tcp-exit FILE] [--udp-exit FILE] [--transport tcp|quic|udp|auto] [--no-relay] | status | stop | connect S1@PORT | server list | client list | network peers | network connect C2
+  start [--port PORT] [--port-range MIN:MAX] [--bind-interface NAME] [--tcp-exit FILE] [--udp-exit FILE] [--transport tcp|quic|udp|auto] [--no-relay] | status | stop | connect S1@PORT | server list | client list | network peers | network connect C2
   --transport udp 强制 QUIC。应用 UDP 另需 --udp、--udp-exit 和 udp_connect 授权，不回退 TCP
   通用参数 --json --dry-run --version --help`
 
@@ -103,7 +120,7 @@ func Execute(role string, args []string) (Result, error) {
 	for i := 0; i < len(args); i++ {
 		k := args[i]
 		switch k {
-		case "--fallback-endpoint", "--sni", "--pass-env", "--config", "--home", "--base", "--port", "--op", "--tcp-exit", "--udp-exit", "--transport", "--accounting",
+		case "--bind-interface", "--port-range", "--application", "--on-failure", "--backup-exit", "--backup-home", "--fail-after", "--recover-after", "--name", "--note", "--fingerprint", "--fallback-endpoint", "--sni", "--pass-env", "--config", "--home", "--base", "--port", "--op", "--tcp-exit", "--udp-exit", "--transport", "--accounting",
 			"--protocol", "--listen", "--allow", "--endpoint", "--target",
 			"--user", "--pass", "--cert", "--key", "--ca",
 			"--format", "--input", "--out", "--payload",
@@ -114,7 +131,7 @@ func Execute(role string, args []string) (Result, error) {
 			}
 			i++
 			opts[k] = args[i]
-		case "--steam-direct", "--server-direct", "--system-proxy", "--json", "--yes", "--dry-run", "--help", "--version", "--udp", "--enable", "--no-env", "--no-open", "--autostart", "--allow-public", "--auto-recover", "--read-only", "--tls", "--no-relay", "--live":
+		case "--clear-note", "--steam-direct", "--server-direct", "--system-proxy", "--json", "--yes", "--dry-run", "--help", "--version", "--udp", "--enable", "--no-env", "--no-open", "--autostart", "--allow-public", "--auto-recover", "--read-only", "--tls", "--no-relay", "--live":
 			if flags[k] {
 				return nil, errors.New("INVALID_ARGUMENT")
 			}
@@ -130,6 +147,33 @@ func Execute(role string, args []string) (Result, error) {
 		return nil, errors.New("INVALID_ARGUMENT")
 	}
 	cmd := strings.Join(words, " ")
+	if opts["--bind-interface"] != "" && cmd != "start" && cmd != "proxy forward" || opts["--port-range"] != "" && (cmd != "start" || opts["--port"] != "0") {
+		return nil, errors.New("INVALID_ARGUMENT")
+	}
+	if hasExitOptions(opts) && cmd != "proxy forward" {
+		return nil, errors.New("INVALID_ARGUMENT")
+	}
+	if len(words) >= 2 && words[0] == "network" && (words[1] == "manage" || words[1] == "permissions") {
+		return runManagement(role, words, opts, flags)
+	}
+	if len(words) >= 2 && words[0] == "network" && slices.Contains([]string{"members", "annotate", "remove"}, words[1]) {
+		return runNetworkMembers(role, words, opts, flags)
+	}
+	if opts["--name"] != "" || opts["--note"] != "" || opts["--fingerprint"] != "" || flags["--clear-note"] {
+		return nil, errors.New("INVALID_ARGUMENT")
+	}
+	if cmd == "config migrate" {
+		return runMigration(role, opts, flags)
+	}
+	if opts["--profile"] != "" && len(words) == 3 && words[0] == "route" && words[1] == "explain" {
+		if len(opts) != 1 || len(flags) > 0 && (len(flags) != 1 || !flags["--json"]) {
+			return nil, errors.New("INVALID_ARGUMENT")
+		}
+		return explainProfile(words[2], opts["--profile"])
+	}
+	if len(words) >= 2 && words[0] == "network" && slices.Contains([]string{"create", "invite", "reinvite", "join"}, words[1]) {
+		return runEnrollment(role, words, opts, flags)
+	}
 	if (opts["--fallback-endpoint"] != "" || opts["--sni"] != "" || opts["--pass-env"] != "" || flags["--steam-direct"] || flags["--server-direct"] || flags["--system-proxy"]) && cmd != "proxy forward" {
 		return nil, errors.New("INVALID_ARGUMENT")
 	}
@@ -159,14 +203,17 @@ func Execute(role string, args []string) (Result, error) {
 	debugCmd := len(words) == 2 && words[0] == "debug"
 	trustSecCmd := cmd == "security status" || cmd == "trust list" || (len(words) == 3 && words[0] == "trust" && words[1] == "revoke")
 	routeCmd := len(words) == 3 && words[0] == "route" && words[1] == "explain"
+	if opts["--application"] != "" && !routeCmd {
+		return nil, errors.New("INVALID_ARGUMENT")
+	}
 	blockCmd := cmd == "block status" || cmd == "block enable" || cmd == "block disable" || cmd == "block monitor"
 	watchdogCmd := cmd == "watchdog start"
 	logsCmd := cmd == "logs"
 	remoteCmd := len(words) == 3 && words[0] == "remote" && (words[1] == "check" || words[1] == "desktop" || words[1] == "shell")
 	sshCmd := len(words) >= 2 && words[0] == "ssh" && (words[1] == "keygen" || words[1] == "serve" || words[1] == "exec")
 	speedCmd := len(words) == 2 && words[0] == "speedtest"
-	transferCmd := len(words) >= 4 && words[0] == "transfer" && (words[1] == "send" || words[1] == "get")
-	transferQCmd := cmd == "transfer status" || (len(words) == 3 && words[0] == "transfer" && (words[1] == "pause" || words[1] == "resume" || words[1] == "cancel" || words[1] == "query"))
+	transferCmd := len(words) >= 4 && words[0] == "transfer" && (words[1] == "send" || words[1] == "get" || words[1] == "queue")
+	transferQCmd := cmd == "transfer inbox" || cmd == "transfer status" || (len(words) == 3 && words[0] == "transfer" && (words[1] == "pause" || words[1] == "resume" || words[1] == "cancel" || words[1] == "query"))
 	nasCmd := cmd == "nas serve"
 	tokenCmd := cmd == "token status" || cmd == "token serve"
 	if opts["--op"] != "" && cmd != "config apply" && cmd != "config rollback" && !speedCmd && !transferCmd && !netplaneCmd || opts["--port"] != "" && cmd != "start" && !guiCmd && !remoteCmd && !watchdogCmd || opts["--base"] != "" && cmd != "config plan" ||
@@ -181,7 +228,7 @@ func Execute(role string, args []string) (Result, error) {
 		flags["--auto-recover"] && cmd != "block monitor" ||
 		(flags["--read-only"] || flags["--tls"]) && !nasCmd ||
 		flags["--no-open"] && !guiCmd ||
-		flags["--live"] && cmd != "transfer status" ||
+		flags["--live"] && cmd != "transfer status" && cmd != "transfer inbox" ||
 		(opts["--dir"] != "" && !installCmd && !autostartCmd && !nasCmd) ||
 		((opts["--mode"] != "" || opts["--url"] != "" || opts["--sha256"] != "") && cmd != "install") ||
 		((opts["--ports"] != "" || opts["--timeout-ms"] != "") && !scanCmd) ||
@@ -208,7 +255,8 @@ func Execute(role string, args []string) (Result, error) {
 		(opts["--input"] != "" && cmd != "protocol import") ||
 		(opts["--out"] != "" && cmd != "protocol export" && !debugCmd) ||
 		(opts["--payload"] != "" && cmd != "proxy test" && !signalCmd) ||
-		((opts["--profile"] != "" || opts["--direction"] != "" || opts["--limit-mbps"] != "") && !speedCmd) ||
+		((opts["--profile"] != "" && cmd != "proxy forward" || opts["--direction"] != "") && !speedCmd) ||
+		(opts["--limit-mbps"] != "" && !speedCmd && !(transferCmd && (len(words) == 5 || words[1] == "queue"))) ||
 		(opts["--path"] != "" && !speedCmd && !transferCmd && !signalCmd) ||
 		(opts["--dest-root"] != "" && !transferCmd) ||
 		(opts["--users-file"] != "" && !nasCmd) ||
@@ -296,7 +344,18 @@ func Execute(role string, args []string) (Result, error) {
 			}
 			enableQUIC = true
 		}
-		options := nrp.ServiceOptions{DisableRelay: flags["--no-relay"], EnableQUIC: enableQUIC}
+		options := nrp.ServiceOptions{DisableRelay: flags["--no-relay"], EnableQUIC: enableQUIC, PortRange: opts["--port-range"]}
+		if options.PortRange != "" {
+			if _, _, e := nrp.ParsePortRange(options.PortRange); e != nil {
+				return nil, e
+			}
+		}
+		if e := nrp.ValidateOutboundInterface(opts["--bind-interface"]); e != nil {
+			return nil, e
+		}
+		if opts["--bind-interface"] != "" && options.EnableQUIC {
+			return nil, errors.New("BOUND_INTERFACE_REQUIRES_TCP")
+		}
 		if options.EnableQUIC && opts["--tcp-exit"] == "" && opts["--udp-exit"] == "" {
 			return nil, errors.New("INVALID_ARGUMENT")
 		}
@@ -317,6 +376,8 @@ func Execute(role string, args []string) (Result, error) {
 		if flags["--dry-run"] {
 			result := Result{"applied": false, "action": req["action"], "network_io": false, "port": port}
 			if cmd == "start" {
+				result["outbound_interface"] = opts["--bind-interface"]
+				result["port_range"] = options.PortRange
 				result["tcp_exit_enabled"] = options.TCPExit.Allow != nil
 				result["udp_exit_enabled"] = options.UDPExit.Allow != nil
 				result["quic_enabled"] = options.EnableQUIC
@@ -332,6 +393,9 @@ func Execute(role string, args []string) (Result, error) {
 			return nil, errors.New("IDENTITY_MISMATCH")
 		}
 		if cmd == "start" {
+			if err = n.BindOutboundInterface(opts["--bind-interface"]); err != nil {
+				return nil, err
+			}
 			ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 			defer cancel()
 			if opts["--port"] == "" {
@@ -600,7 +664,12 @@ func Execute(role string, args []string) (Result, error) {
 	}
 	return nil, errors.New("UNSUPPORTED")
 }
-func Run(role string, args []string) int { return Render(os.Stdout, role, args) }
+func Run(role string, args []string) int {
+	if platform.ProxyGuardMain(args) {
+		return 0
+	}
+	return Render(os.Stdout, role, args)
+}
 func Render(w io.Writer, role string, args []string) int {
 	out, err := Execute(role, args)
 	code := 0
@@ -620,10 +689,28 @@ func Render(w io.Writer, role string, args []string) int {
 			code = 2
 		} else {
 			errCode := err.Error()
+			for _, issue := range []error{platform.ErrProxyUnconfirmed, platform.ErrProxyExternal, platform.ErrProxyRecovery, platform.ErrProxyPending, platform.ErrProxyBusy, platform.ErrProxyConflict, platform.ErrProxyGuard} {
+				if errors.Is(err, issue) {
+					errCode = issue.Error()
+					break
+				}
+			}
 			if strings.HasPrefix(errCode, "PERSIST_FAILED") {
 				errCode = "PERSIST_FAILED"
 			}
 			switch errCode {
+			case "SYSTEM_PROXY_UNCONFIRMED":
+				out = Result{"error": errCode, "hint": hint("Windows 未确认使用本次代理，已恢复设置。请改用应用代理", "Windows did not select the requested proxy. Settings restored. Use application proxy mode.")}
+			case "SYSTEM_PROXY_CONFLICT", "SYSTEM_PROXY_BUSY":
+				code = 3
+				out = Result{"error": errCode, "hint": hint("已有代理、PAC 或正在运行的代理会话。请使用应用代理", "Existing system proxy, PAC or active session. Use application proxy mode.")}
+			case "SYSTEM_PROXY_PENDING", "SYSTEM_PROXY_RECOVERY":
+				out = Result{"error": errCode, "hint": hint("停止代理后运行 norain proxy recover --yes，再检查系统设置", "Stop forwarding and run norain proxy recover --yes, then verify system settings.")}
+			case "SYSTEM_PROXY_CHANGED":
+				code = 3
+				out = Result{"error": errCode, "hint": hint("已保留外部修改。请检查 Windows 代理设置", "External changes preserved. Check Windows proxy settings.")}
+			case "SYSTEM_PROXY_GUARD":
+				out = Result{"error": errCode, "hint": hint("恢复进程不可用，请检查系统代理设置", "Recovery helper unavailable. Check Windows proxy settings.")}
 			case "INVALID_ARGUMENT":
 				code = 2
 				out = Result{"error": errCode, "hint": hint("运行 commands 查看用法", "Run commands or --help for usage")}
@@ -638,6 +725,12 @@ func Render(w io.Writer, role string, args []string) int {
 			case "PUBLIC_SCAN_WARNING":
 				code = 3
 				out = Result{"error": errCode, "warning": hint("安全警告：目标包含公网 IP/网段。未经明确书面授权对公网主机或网段进行扫描可能触犯相关法律法规及服务商条款，请仅对您拥有或已获书面授权的资产执行探测！", "SECURITY WARNING: Target includes public IP/CIDR. Scanning public hosts without explicit written authorization may violate laws and terms of service!"), "hint": hint("如已获明确授权，请显式附加 --allow-public --yes 确认执行", "If explicitly authorized, pass --allow-public --yes to confirm")}
+			case "MEMBER_REMOVED":
+				code = 3
+				out = Result{"error": errCode, "hint": hint("设备已移出。请从建网端重新邀请，使用新目录加入并重新授权", "Device removed. Reinvite it from the coordinator, join in a new home and request fresh grants.")}
+			case "INVALID_INVITE", "INVITE_EXPIRED":
+				code = 3
+				out = Result{"error": errCode, "hint": hint("检查邀请文件、有效期和邀请端是否仍在等待。已使用的邀请不可重复使用。", "Check the invitation file, expiry and listener. Invitations are single-use.")}
 			case "ALREADY_EXISTS", "IDENTITY_MISMATCH", "INVALID_CA", "INVALID_TLS_CONFIG":
 				out = Result{"error": errCode, "hint": hint("检查节点目录、证书和身份，不覆盖原件", "Check node home, certificate, and identity; existing files preserved")}
 			case "KEY_PROTECTION_FAILED", "UNSAFE_KEY_FILE":

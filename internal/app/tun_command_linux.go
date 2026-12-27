@@ -32,13 +32,30 @@ func runTUNCommand(role, action string, opts map[string]string, flags map[string
 	var cfg netplane.TUNConfig
 	var policy netplane.TunnelConfig
 	port := 0
+	bindHost, portRange, outboundInterface := opts["--host"], opts["--port-range"], opts["--bind-interface"]
+	if bindHost == "" {
+		bindHost = nrp.Host
+	}
+	if action != "restore" {
+		if !server && (opts["--host"] != "" || portRange != "") || server && bindHost != "0.0.0.0" && bindHost != nrp.Host {
+			return nil, bad
+		}
+		if e := nrp.ValidateOutboundInterface(outboundInterface); e != nil {
+			return nil, e
+		}
+		if portRange != "" {
+			if _, _, e := nrp.ParsePortRange(portRange); e != nil || opts["--port"] != "0" {
+				return nil, bad
+			}
+		}
+	}
 	if action != "restore" {
 		if !nrp.ValidDeviceID(endpoint) || server != (nrp.InferDeviceRole(role) == "server") || !server && opts["--port"] != "" || server && opts["--dns"] != "" {
 			return nil, bad
 		}
 		if s := opts["--port"]; s != "" {
 			p, e := strconv.ParseUint(s, 10, 16)
-			if e != nil || p == 0 {
+			if e != nil || p == 0 && portRange == "" {
 				return nil, bad
 			}
 			port = int(p)
@@ -87,6 +104,7 @@ func runTUNCommand(role, action string, opts map[string]string, flags map[string
 		out["plan"] = plan
 		out["endpoint"] = endpoint
 		out["allowed_ips"] = policy.Remote
+		out["outbound_interface"], out["host"], out["port_range"] = outboundInterface, bindHost, portRange
 	}
 	if !apply {
 		return out, nil
@@ -130,6 +148,9 @@ func runTUNCommand(role, action string, opts map[string]string, flags map[string
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer cancel()
 	if server {
+		if e = n.BindOutboundInterface(outboundInterface); e != nil {
+			return nil, e
+		}
 		handler := func(child context.Context, peer string, c net.Conn) {
 			if peer != endpoint {
 				return
@@ -139,9 +160,9 @@ func runTUNCommand(role, action string, opts map[string]string, flags map[string
 				fmt.Fprintln(os.Stderr, "TUN:", err)
 			}
 		}
-		e = nrp.ServeHostWithOptions(ctx, n, nrp.Host, port, func(nrp.Address) {}, nrp.ServiceOptions{EnableQUIC: true, IPHandler: handler})
+		e = nrp.ServeHostWithOptions(ctx, n, bindHost, port, func(nrp.Address) {}, nrp.ServiceOptions{PortRange: portRange, EnableQUIC: true, IPHandler: handler})
 	} else {
-		exit, err := nrp.NewExitClient(n, endpoint, "quic")
+		exit, err := nrp.NewIPExitClient(n, endpoint, outboundInterface)
 		if err != nil {
 			return nil, err
 		}

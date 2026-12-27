@@ -11,7 +11,8 @@ proc parseFrame {line} {
     return $fields
 }
 if {[gets stdin line] < 0} {exit 1}
-lassign [parseFrame $line] home locator port endpoint listen allow protocol config modes
+lassign [parseFrame $line] home locator port endpoint listen allow protocol config modes outboundInterface interfaceLabels interfaceNames
+set lastAction ""
 set busy 0
 set owned 0
 set closing 0
@@ -21,16 +22,17 @@ set lastMode ""
 set detail ""
 set notice "正在读取本地状态…"
 proc submit {action} {
-    global busy home locator port endpoint listen allow protocol config notice closing
+    global busy home locator port endpoint listen allow protocol config notice closing outboundInterface lastAction
     if {$busy} {return}
     if {$action in {save remove}} {
         if {[tk_messageBox -icon question -type yesno -default no -message "确认更新静态节点列表？保存会替换同名节点。"] ne "yes"} {return}
     }
     set fields {}
-    foreach v [list $action $home $locator $port $endpoint $listen $allow $protocol $config] {
+    foreach v [list $action $home $locator $port $endpoint $listen $allow $protocol $config $outboundInterface] {
         lappend fields [binary encode base64 -maxlen 0 [encoding convertto utf-8 $v]]
     }
     set busy 1
+    set lastAction $action
     if {$action ne "refresh"} {set notice "正在处理…"}
     .left.home configure -state disabled
     .traffic.mode configure -state disabled
@@ -60,8 +62,13 @@ proc receive {} {
     .traffic.mode current [lsearch -exact {both client exit} $mode]
     .traffic.mode configure -state readonly
     set busy 0
+    if {$::lastAction eq "publicConnect" && [string match "公网连接成功*" $notice]} {
+        set ::endpoint [lindex [split $::locator @] 0]
+        set ::allow public
+    }
     if {$closing} {submit exit; destroy .; return}
     if {!$owned} {.left.home configure -state normal}
+    .left.adapter configure -state [expr {$owned ? "disabled" : "readonly"}]
     set carrier "实际承载   $actual"
     set up "↑  $sent"
     set down "↓  $received"
@@ -139,15 +146,20 @@ ttk::button .left.browse -text "选择目录" -command {set p [tk_chooseDirector
 grid .left.browse -row 2 -column 3
 field .left locator "服务器或节点   设备名@主机:端口" 3 0 3
 field .left port "端口 (0 自动)" 3 3 1
-action .left connect 连接 5 0
+action .left connect 组网注册 5 0
 action .left start 启动节点 5 1
 action .left probe 测延迟 5 2
 action .left disconnect 断开 5 3
-action .left save 保存节点 6 0
-action .left remove 移除节点 6 1
-action .left peers 查看节点 6 2 2
+ttk::combobox .left.adapter -values [split $interfaceLabels "\n"] -state readonly -width 28
+.left.adapter current [lsearch -exact [split $interfaceNames "\n"] $outboundInterface]
+bind .left.adapter <<ComboboxSelected>> {set ::outboundInterface [lindex [split $::interfaceNames "\n"] [.left.adapter current]]}
+grid .left.adapter -row 6 -column 0 -columnspan 3 -sticky ew -padx 3
+action .left publicConnect 公网连接 6 3
+action .left save 保存节点 7 0
+action .left remove 移除节点 7 1
+action .left peers 查看节点 7 2 2
 listbox .left.list -height 5 -width 35 -exportselection 0
-grid .left.list -row 7 -column 0 -columnspan 4 -rowspan 4 -sticky nsew -padx 3
+grid .left.list -row 8 -column 0 -columnspan 4 -rowspan 3 -sticky nsew -padx 3
 bind .left.list <<ListboxSelect>> {set i [.left.list curselection];if {$i ne "" && $i>0} {set locator [.left.list get $i];if {[string match "NRP *" $protocol]} {set endpoint [lindex [split $locator @] 0]}}}
 field .right endpoint 出口设备或上游地址 1 0 3
 field .right listen 本机端口 1 3 1

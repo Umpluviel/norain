@@ -19,7 +19,7 @@ import (
 	"norain.local/norain/internal/routing"
 )
 
-// TCPPolicy is an opt-in, per-device exact allow list. A domain requires
+// TCPPolicy is an opt-in, per-device exact allow list or public Internet scope. A domain requires
 // both its own entry and explicit numeric entries for all returned addresses.
 type TCPPolicy struct {
 	DNS, Datasets []string
@@ -114,8 +114,13 @@ type tcpExit struct {
 	idle        time.Duration
 }
 
+func (c *tcpClientPolicy) permits(target string) bool {
+	return c != nil && (c.public && routing.PublicTarget(target) || c.allow[target])
+}
+
 type tcpClientPolicy struct {
-	allow map[string]bool
+	public bool
+	allow  map[string]bool
 	exitCounters
 }
 
@@ -209,6 +214,10 @@ func (p TCPPolicy) compile() (*tcpExit, error) {
 		if !ValidDeviceID(device) || len(targets) == 0 {
 			return nil, invalid
 		}
+		if len(targets) == 1 && targets[0] == routing.Public {
+			e.clients[device] = &tcpClientPolicy{public: true}
+			continue
+		}
 		entries := make(map[string]bool, len(targets))
 		for _, target := range targets {
 			name, err := routing.Normalize(target)
@@ -228,17 +237,23 @@ func (p TCPPolicy) compile() (*tcpExit, error) {
 func (e *tcpExit) resolve(ctx context.Context, peer, target, exit string, lookup routing.Lookup) (netip.AddrPort, error) {
 	denied := errors.New("POLICY_DENIED")
 	client := e.clients[peer]
-	if client == nil || !client.allow[target] {
+	if !client.permits(target) {
 		return netip.AddrPort{}, denied
 	}
-	if e.routes == nil {
+	if e.routes == nil && !client.public {
 		v, err := netip.ParseAddrPort(target)
 		if err != nil {
 			return netip.AddrPort{}, denied
 		}
 		return v, nil
 	}
-	addrs, err := e.routes.Resolve(ctx, target, exit, lookup)
+	var addrs []netip.AddrPort
+	var err error
+	if client.public {
+		addrs, err = routing.ResolvePublic(ctx, target, exit, e.routes, lookup)
+	} else {
+		addrs, err = e.routes.Resolve(ctx, target, exit, lookup)
+	}
 	if errors.Is(err, routing.ErrDNS) {
 		return netip.AddrPort{}, errors.New("TARGET_UNAVAILABLE")
 	}
@@ -246,7 +261,7 @@ func (e *tcpExit) resolve(ctx context.Context, peer, target, exit string, lookup
 		return netip.AddrPort{}, denied
 	}
 	for _, addr := range addrs {
-		if !client.allow[addr.String()] {
+		if !client.permits(addr.String()) {
 			return netip.AddrPort{}, denied
 		}
 	}

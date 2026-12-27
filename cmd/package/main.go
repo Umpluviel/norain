@@ -164,6 +164,7 @@ func main() {
 	common := bundle{}
 	common.add("configs", "licenses", "docs/总目标.md", "docs/已完成.md", "docs/未完成.md", "docs/config-schema.json", "internal/app/protocols.json", "go.sum")
 	common.addSprintDocs()
+	common.add("docs/norain3终极开发目标.md")
 	src := sourceBundle(common)
 	if *check != "" {
 		if !bytes.Equal(src.checksums(), read(*check)) {
@@ -185,7 +186,7 @@ func main() {
 		panic("config schema differs from CLI")
 	}
 	packages := bundle{}
-	common["README.md"] = src["scripts/sprint-core.md"]
+	common["README.md"] = src["docs/sprint/three-goals.md"]
 	src.add("dist/SHA256SUMS")
 	packages[version.Prefix+"source.zip"] = src.pack(false)
 	all := bundle{}

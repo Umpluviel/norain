@@ -30,6 +30,7 @@ var ValidActions = []string{
 	"file_write",
 	"speedtest",
 	"tcp_connect", "udp_connect", "ip_tunnel",
+	"manage_members", "manage_tcp", "manage_udp", "manage_tunnel", "manage_speedtest",
 }
 
 // ActionPrivilege returns the privilege class for an action ("view", "read", or "control").
@@ -40,7 +41,8 @@ func ActionPrivilege(action string) string {
 		return "view"
 	case "traffic_stats", "server_resources", "file_read", "speedtest":
 		return "read"
-	case "desktop_control", "terminal", "proxy_manage", "file_write", "tcp_connect", "udp_connect", "ip_tunnel":
+	case "desktop_control", "terminal", "proxy_manage", "file_write", "tcp_connect", "udp_connect", "ip_tunnel",
+		"manage_members", "manage_tcp", "manage_udp", "manage_tunnel", "manage_speedtest":
 		return "control"
 	default:
 		return ""
@@ -88,7 +90,7 @@ func ActionRolesAllowed(actor, actorRole, target, targetRole, action string) boo
 	if targetRole == "" {
 		targetRole = InferRole(target)
 	}
-	if action == "tcp_connect" || action == "udp_connect" || action == "ip_tunnel" {
+	if IsManagement(action) || action == "tcp_connect" || action == "udp_connect" || action == "ip_tunnel" {
 		return strings.EqualFold(actorRole, "client") && strings.EqualFold(targetRole, "server")
 	}
 	if strings.EqualFold(actorRole, "server") && strings.EqualFold(targetRole, "client") {
@@ -101,18 +103,21 @@ func ActionRolesAllowed(actor, actorRole, target, targetRole, action string) boo
 }
 
 type Grant struct {
-	ID         string    `json:"id"`
-	Network    string    `json:"network"`
-	Actor      string    `json:"actor"`
-	Target     string    `json:"target"`
-	Action     string    `json:"action"`
-	Privilege  string    `json:"privilege,omitempty"`
-	TTLSeconds int       `json:"ttl_seconds"`
-	Status     string    `json:"status"` // pending, approved, denied, revoked, expired
-	Generation uint64    `json:"generation,omitempty"`
-	CreatedAt  time.Time `json:"created_at"`
-	ExpiresAt  time.Time `json:"expires_at"`
-	Reason     string    `json:"reason,omitempty"`
+	ManagerFingerprint string    `json:"manager_fingerprint,omitempty"`
+	DelegationID       string    `json:"delegation_id,omitempty"`
+	DecidedBy          string    `json:"decided_by,omitempty"`
+	ID                 string    `json:"id"`
+	Network            string    `json:"network"`
+	Actor              string    `json:"actor"`
+	Target             string    `json:"target"`
+	Action             string    `json:"action"`
+	Privilege          string    `json:"privilege,omitempty"`
+	TTLSeconds         int       `json:"ttl_seconds"`
+	Status             string    `json:"status"` // pending, approved, denied, revoked, expired
+	Generation         uint64    `json:"generation,omitempty"`
+	CreatedAt          time.Time `json:"created_at"`
+	ExpiresAt          time.Time `json:"expires_at"`
+	Reason             string    `json:"reason,omitempty"`
 }
 
 type RevocationEvent struct {
@@ -331,6 +336,13 @@ func (s *Store) loadLocked(ownerToken string) error {
 				s.network = snap.Network
 			}
 			if snap.Grants != nil {
+				for id, g := range snap.Grants {
+					if g == nil || g.ID != id {
+						s.lastPersistErr = errors.New("INVALID_SETTINGS")
+						s.persistErrCount++
+						return s.lastPersistErr
+					}
+				}
 				s.grants = snap.Grants
 			} else {
 				s.grants = map[string]*Grant{}
@@ -442,6 +454,23 @@ func (s *Store) loadLocked(ownerToken string) error {
 				}
 				healed = true
 			}
+		}
+	}
+	// On recovery a revoke audit may have reached disk before the updated
+	// snapshot. Fail closed on missing, revoked or inconsistent parent grants.
+	for _, g := range s.grants {
+		if g.Status != "approved" || g.DelegationID == "" {
+			continue
+		}
+		parent := s.grants[g.DelegationID]
+		if parent == nil || parent.ID != g.DelegationID || parent.Network != g.Network || parent.Target != g.Target ||
+			parent.Actor != g.DecidedBy || parent.Actor == g.Actor || parent.Status != "approved" && parent.Status != "expired" ||
+			parent.DelegationID != "" || len(parent.ManagerFingerprint) != 64 || ManagedService(parent.Action) != g.Action ||
+			g.ExpiresAt.After(parent.ExpiresAt) {
+			g.Status = "revoked"
+			g.Reason = "delegation_invalid"
+			g.Generation++
+			healed = true
 		}
 	}
 	if healed {
@@ -795,6 +824,17 @@ func (s *Store) AuditLog() []AuditEntry {
 
 // SubmitRequest creates a pending assistance request. C->C only requests by default.
 func (s *Store) SubmitRequest(network, actor, target, action string, ttlSeconds int, opID string) (Grant, error) {
+	return s.SubmitBoundRequest(network, actor, target, action, ttlSeconds, opID, "")
+}
+
+func (s *Store) SubmitBoundRequest(network, actor, target, action string, ttlSeconds int, opID, fingerprint string) (Grant, error) {
+	if IsManagement(action) {
+		if len(fingerprint) != 64 || ttlSeconds < 1 || ttlSeconds > 86400 {
+			return Grant{}, errors.New("INVALID_ARGUMENT")
+		}
+	} else {
+		fingerprint = ""
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if network != s.network {
@@ -816,16 +856,17 @@ func (s *Store) SubmitRequest(network, actor, target, action string, ttlSeconds 
 	rand.Read(id[:])
 	now := time.Now().UTC()
 	g := &Grant{
-		ID:         "gr-" + hex.EncodeToString(id[:]),
-		Network:    network,
-		Actor:      actor,
-		Target:     target,
-		Action:     action,
-		Privilege:  ActionPrivilege(action),
-		TTLSeconds: ttlSeconds,
-		Status:     "pending",
-		CreatedAt:  now,
-		ExpiresAt:  now.Add(time.Duration(ttlSeconds) * time.Second),
+		ManagerFingerprint: fingerprint,
+		ID:                 "gr-" + hex.EncodeToString(id[:]),
+		Network:            network,
+		Actor:              actor,
+		Target:             target,
+		Action:             action,
+		Privilege:          ActionPrivilege(action),
+		TTLSeconds:         ttlSeconds,
+		Status:             "pending",
+		CreatedAt:          now,
+		ExpiresAt:          now.Add(time.Duration(ttlSeconds) * time.Second),
 	}
 	s.grants[g.ID] = g
 	_ = s.recordAudit(actor, target, "request:"+action, "self", "pending", opID, "")
@@ -847,6 +888,10 @@ func (s *Store) Approve(id, approver, opID string) (Grant, error) {
 		_ = s.recordAudit(approver, g.Target, "approve:"+g.Action, "none", "POLICY_DENIED", opID, "not target")
 		return Grant{}, errors.New("POLICY_DENIED")
 	}
+	return s.approveLocked(g, approver, opID, nil)
+}
+
+func (s *Store) approveLocked(g *Grant, approver, opID string, parent *Grant) (Grant, error) {
 	if !ActionRolesAllowed(g.Actor, s.roleOfLocked(g.Actor), g.Target, s.roleOfLocked(g.Target), g.Action) {
 		_ = s.recordAudit(approver, g.Actor, "approve:"+g.Action, g.ID, "POLICY_DENIED", opID, "role-boundary")
 		return Grant{}, errors.New("POLICY_DENIED")
@@ -856,10 +901,20 @@ func (s *Store) Approve(id, approver, opID string) (Grant, error) {
 	}
 	prev := *g
 	now := time.Now().UTC()
+	if IsManagement(g.Action) && !now.Before(g.ExpiresAt) {
+		return Grant{}, errors.New("INVALID_STATE")
+	}
 	g.Status = "approved"
+	g.DecidedBy = approver
 	g.Generation++
 	g.Privilege = ActionPrivilege(g.Action)
 	g.ExpiresAt = now.Add(time.Duration(g.TTLSeconds) * time.Second)
+	if parent != nil {
+		g.DelegationID = parent.ID
+		if parent.ExpiresAt.Before(g.ExpiresAt) {
+			g.ExpiresAt = parent.ExpiresAt
+		}
+	}
 	_ = s.recordAudit(approver, g.Actor, "approve:"+g.Action, g.ID, "approved", opID, "")
 	if err := s.saveLocked(); err != nil {
 		*g = prev
@@ -878,7 +933,15 @@ func (s *Store) Deny(id, decider, reason, opID string) (Grant, error) {
 	if decider != g.Target {
 		return Grant{}, errors.New("POLICY_DENIED")
 	}
+	return s.denyLocked(g, decider, reason, opID)
+}
+
+func (s *Store) denyLocked(g *Grant, decider, reason, opID string) (Grant, error) {
+	if g.Status != "pending" {
+		return Grant{}, errors.New("INVALID_STATE")
+	}
 	g.Status = "denied"
+	g.DecidedBy = decider
 	g.Reason = reason
 	_ = s.recordAudit(decider, g.Actor, "deny:"+g.Action, g.ID, "denied", opID, reason)
 	if err := s.saveLocked(); err != nil {
@@ -898,30 +961,42 @@ func (s *Store) Revoke(id, revoker, reason, opID string) (Grant, error) {
 		s.mu.Unlock()
 		return Grant{}, errors.New("POLICY_DENIED")
 	}
-	g.Status = "revoked"
-	g.Generation++
-	g.Reason = reason
-	auditErr := s.recordAudit(revoker, g.Actor, "revoke:"+g.Action, g.ID, "revoked", opID, reason)
+	return s.revokeAndUnlock(g, revoker, reason, opID)
+}
+
+// Called with s.mu held. Save the parent and all dependent decisions in one
+// snapshot. Dispatch after unlocking, as hooks can call back into the store.
+func (s *Store) revokeAndUnlock(g *Grant, revoker, reason, opID string) (Grant, error) {
+	var queue []pendingRevocationDispatch
+	var auditErr error
+	now := time.Now().UTC()
+	revoke := func(item *Grant, why string) {
+		item.Status = "revoked"
+		item.Generation++
+		item.Reason = why
+		item.DecidedBy = revoker
+		if err := s.recordAudit(revoker, item.Actor, "revoke:"+item.Action, item.ID, "revoked", opID, why); err != nil {
+			auditErr = err
+		}
+		ev := RevocationEvent{Kind: "revoked", GrantID: item.ID, Network: item.Network, Actor: item.Actor, Target: item.Target, Action: item.Action, Reason: why, Timestamp: now}
+		queue = append(queue, pendingRevocationDispatch{ev: ev, hooks: s.collectHooksLocked(ev)})
+	}
+	revoke(g, reason)
+	if IsManagement(g.Action) {
+		for _, child := range s.grants {
+			if child.DelegationID == g.ID && child.Status == "approved" {
+				revoke(child, "delegation_revoked")
+			}
+		}
+	}
 	saveErr := s.saveLocked()
 	out := *g
-	ev := RevocationEvent{
-		Kind:      "revoked",
-		GrantID:   g.ID,
-		Network:   g.Network,
-		Actor:     g.Actor,
-		Target:    g.Target,
-		Action:    g.Action,
-		Reason:    reason,
-		Timestamp: time.Now().UTC(),
-	}
-	hooks := s.collectHooksLocked(ev)
 	s.mu.Unlock()
-	dispatchRevocationHooks(hooks, ev)
-	if saveErr != nil {
-		return out, fmt.Errorf("PERSIST_FAILED: %w", saveErr)
+	for _, d := range queue {
+		dispatchRevocationHooks(d.hooks, d.ev)
 	}
-	if auditErr != nil {
-		return out, fmt.Errorf("PERSIST_FAILED: %w", auditErr)
+	if err := errors.Join(saveErr, auditErr); err != nil {
+		return out, fmt.Errorf("PERSIST_FAILED: %w", err)
 	}
 	return out, nil
 }
@@ -936,7 +1011,7 @@ func (s *Store) ListGrants(target string) []Grant {
 			continue
 		}
 		cp := *g
-		if cp.Status == "approved" && !now.Before(cp.ExpiresAt) {
+		if (cp.Status == "approved" || cp.Status == "pending" && IsManagement(cp.Action)) && !now.Before(cp.ExpiresAt) {
 			cp.Status = "expired"
 		}
 		out = append(out, cp)

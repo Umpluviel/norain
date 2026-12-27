@@ -35,6 +35,8 @@ func uniqueTaskID() string {
 }
 
 type TaskState struct {
+	Queued        bool      `json:"queued,omitempty"`
+	LimitMbps     int       `json:"limit_mbps,omitempty"`
 	ID            string    `json:"task_id"`
 	Direction     string    `json:"direction"` // send, get
 	Source        string    `json:"source"`

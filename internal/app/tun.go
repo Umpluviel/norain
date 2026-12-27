@@ -52,7 +52,7 @@ func networkExtension(role string, args []string) (Result, bool, error) {
 	case runTUN && args[1] == "restore":
 		allowed = []string{"--home", "--name"}
 	case runTUN:
-		allowed = []string{"--home", "--name", "--addresses", "--routes", "--mode", "--mtu", "--dns", "--endpoint", "--allowed-ips", "--port"}
+		allowed = []string{"--home", "--name", "--addresses", "--routes", "--mode", "--mtu", "--dns", "--endpoint", "--allowed-ips", "--port", "--port-range", "--host", "--bind-interface"}
 	case args[0] == "tun" && args[1] == "plan":
 		allowed = []string{"--name", "--addresses", "--pool", "--peer", "--routes", "--dns", "--mtu", "--mode"}
 	case args[0] == "hy2" && (args[1] == "serve" || args[1] == "forward"):

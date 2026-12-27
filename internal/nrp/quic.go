@@ -30,6 +30,9 @@ func quicExitConfig() *quic.Config {
 // DialQUIC uses one reliable bidirectional stream on a dedicated connection.
 // It never downgrades to another transport, including on handshake timeout.
 func DialQUIC(ctx context.Context, n *Node, exit Address, target string) (net.Conn, error) {
+	if n != nil && n.outboundInterface != "" {
+		return nil, errors.New("BOUND_INTERFACE_REQUIRES_TCP")
+	}
 	return dialExit(ctx, n, exit, target, "quic", dialQUICStream)
 }
 
@@ -163,6 +166,18 @@ func listenQUICExit(n *Node, a *net.TCPAddr, datagrams bool) (*quicExitListener,
 	tr := &quic.Transport{Conn: udp}
 	cfg := n.Config.Clone()
 	cfg.NextProtos = []string{muxALPN, quicExitALPN}
+	if n.certificateRefresh {
+		// Certificate reload must preserve this listener's application
+		// protocols instead of replacing them with the base TCP config.
+		cfg.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
+			fresh, e := n.currentTLSConfig()
+			if e != nil {
+				return nil, e
+			}
+			fresh.NextProtos = []string{muxALPN, quicExitALPN}
+			return fresh, nil
+		}
+	}
 	config := quicExitConfig()
 	config.EnableDatagrams = datagrams
 	config.MaxIncomingStreams = 65
@@ -223,6 +238,7 @@ func (s *Service) quicSession(conn *quic.Conn) {
 	if err != nil || role != "client" || !ValidDeviceID(peer) || cert.VerifyHostname(peer) != nil || s.node.IsRevoked(cert.Raw) {
 		return
 	}
+	defer s.watchMember(state.TLS, func() { _ = conn.CloseWithError(1, "POLICY_DENIED") })()
 	if state.TLS.NegotiatedProtocol == muxALPN {
 		s.serveMux(conn, peer, role)
 		return

@@ -14,7 +14,6 @@ import (
 	"strings"
 
 	"norain.local/norain/internal/dnsroute"
-	"norain.local/norain/internal/routing"
 )
 
 type Field struct {
@@ -45,7 +44,10 @@ var Schema = []Field{
 	{"policy.blocked_devices", []string{}, "string[]", "1–32 位设备 ID", "拒绝与指定设备建立业务通道", "不能阻断自身或重复列出", false},
 	{"policy.dns", []string{}, "string[]", "最多 64 条后缀与上游地址，每组最多 4 项", "udp、tcp、https、tls、quic 数字地址，可附 TLS 名称", "最长标签后缀匹配，配置后不回退系统 DNS", true},
 	{"policy.datasets", []string{}, "string[]", "最多 256 条 geoip:标签 CIDR 或 geosite:标签 域名", "使用本地提供的规则数据", "标签必须与规则一致", true},
-	{"policy.application_pid", int64(0), "integer", "0 或 Linux 当前用户自有的进程 PID", "启用回环 TCP 连接所有者和可执行文件名核对", "需同时设置 application，0 表示不校验进程", true},
+	{"policy.preset", "rules", "string", "rules / auto / split / global / direct", "客户端未命中显式规则时使用的分流预设", "rules 保持未命中即阻断；其他预设需指定 policy.exit", false},
+	{"policy.exit", "", "string", "空或 1–32 位设备 ID", "分流预设的默认 NRP 出口", "必须列入客户端 endpoint；不授予出口权限", true},
+	{"policy.processes", []string{}, "string[]", "最多 16 条，每条为应用标签、PID、可执行文件名", "同一 TCP 入口按已核对的客户端进程分流", "未列出的进程拒绝连接，与单应用限制互斥", true},
+	{"policy.application_pid", int64(0), "integer", "0 或 Windows、Linux 当前用户自有的进程 PID", "启用回环 TCP 连接所有者和可执行文件名核对", "需同时设置 application，0 表示不校验进程", true},
 	{"policy.application", "", "string", "空或 1–32 位配置标识", "按入口配置匹配 app:标识", "不能作为进程身份凭证", true},
 	{"policy.routes", []string{}, "string[]", "最多 256 条，每条为优先级、动作、域名或 IP 网段、端口", "按目标选择 direct、proxy:设备ID 或 block", "显式阻断优先，域名和解析后的地址均须命中同一出口", true},
 }
@@ -140,7 +142,7 @@ func Parse(b []byte) (Values, error) {
 				}
 			case []string:
 				list, ok := x.([]any)
-				if key == "policy.routes" || key == "policy.datasets" || key == "policy.dns" {
+				if key == "policy.processes" || key == "policy.routes" || key == "policy.datasets" || key == "policy.dns" {
 					if !ok || len(list) > 256 {
 						return nil, Invalid{key, "需要不超过 256 条的分流规则数组"}
 					}
@@ -219,7 +221,15 @@ func Parse(b []byte) (Values, error) {
 	if pid := v["policy.application_pid"].(int64); pid != 0 && (pid < 2 || pid > 4194304 || v["policy.application"] == "") {
 		return nil, Invalid{"policy.application_pid", "需要可执行文件名和有效 PID"}
 	}
-	if _, err := routing.Compile(v["policy.routes"].([]string), v["policy.datasets"].([]string), v["policy.application"].(string)); err != nil {
+	processes, err := v.Processes()
+	if err != nil {
+		return nil, err
+	}
+	app := v["policy.application"].(string)
+	if len(processes) > 0 {
+		app = processes[0].Label
+	}
+	if _, err := v.RoutePolicy(app); err != nil {
 		return nil, Invalid{"policy.routes", err.Error()}
 	}
 	if _, err := dnsroute.Parse(v["policy.dns"].([]string)); err != nil {

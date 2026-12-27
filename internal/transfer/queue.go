@@ -233,6 +233,8 @@ func UpsertTask(homeDir string, st TaskState) error {
 				if st.Status != prev {
 					return errors.New("INVALID_STATE")
 				}
+			} else if st.Queued && list[i].Queued && prev == "running" && st.Status == "pending" && st.Error == "CHANNEL_FAILED" {
+				// Interrupted queue worker. Explicit pause and cancel are separate states.
 			} else if err := ValidateTaskTransition(prev, st.Status); err != nil {
 				return err
 			}
@@ -323,6 +325,9 @@ func RecoverInterruptedTasks(homeDir string) ([]TaskState, error) {
 		switch list[i].Status {
 		case "running":
 			list[i].Status = "paused"
+			if list[i].Queued {
+				list[i].Status = "pending"
+			}
 			list[i].Error = ""
 		case "committing":
 			if list[i].Direction == "get" {
@@ -414,6 +419,22 @@ func RecordReceipt(homeDir string, r TransferReceipt) error {
 	return writeJSONAtomic(homeDir, receiptsPath(homeDir), st)
 }
 
+// MakeReceiptSpace releases a bounded tail of the current attempt's staging
+// file on ENOSPC. Never truncate the previously accepted prefix or the source.
+// RecordReceipt rewrites its index atomically and needs room for the old
+// index plus the new record. A concurrent writer can still exhaust this space.
+func MakeReceiptSpace(home string, stage *os.File, start, received int64) int64 {
+	budget := int64(64 << 10)
+	if info, err := os.Stat(receiptsPath(home)); err == nil {
+		budget += min(info.Size(), 4<<20)
+	}
+	keep := max(start, received-budget)
+	if stage.Truncate(keep) != nil {
+		return received
+	}
+	return keep
+}
+
 // GetReceipt uses the task index only for callers without an operation ID.
 // A task may have failed earlier and subsequently been retried.
 func GetReceipt(homeDir, taskID, operationID string) (TransferReceipt, bool, error) {
@@ -433,4 +454,20 @@ func GetReceipt(homeDir, taskID, operationID string) (TransferReceipt, bool, err
 	}
 	r, ok := st.ByTask[taskID]
 	return r, ok, nil
+}
+
+func ListReceipts(home string) ([]TransferReceipt, error) {
+	mu := receiptMutex(home)
+	mu.Lock()
+	defer mu.Unlock()
+	st, err := readReceiptsLocked(home)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]TransferReceipt, 0, len(st.ByTask))
+	for _, r := range st.ByTask {
+		out = append(out, r)
+	}
+	slices.SortFunc(out, func(a, b TransferReceipt) int { return b.UpdatedAt.Compare(a.UpdatedAt) })
+	return out, nil
 }

@@ -23,12 +23,13 @@ import (
 )
 
 type dedicatedTUN struct {
-	home, endpoint string
-	server         bool
-	port           int
-	cfg            netplane.TUNConfig
-	policy         netplane.TunnelConfig
-	driver         netplane.WindowsDriver
+	bindHost, portRange, outboundInterface string
+	home, endpoint                         string
+	server                                 bool
+	port                                   int
+	cfg                                    netplane.TUNConfig
+	policy                                 netplane.TunnelConfig
+	driver                                 netplane.WindowsDriver
 }
 
 var dedicatedName = regexp.MustCompile("^norain-[a-zA-Z0-9_-]{1,25}$")
@@ -40,6 +41,23 @@ func runTUNCommand(role, action string, opts map[string]string, flags map[string
 func windowsTUNCommand(role, action string, opts map[string]string, flags map[string]bool, run func(string, string, dedicatedTUN) error) (Result, error) {
 	bad := errors.New("INVALID_ARGUMENT")
 	d := dedicatedTUN{home: opts["--home"], endpoint: opts["--endpoint"], server: action == "serve"}
+	d.bindHost, d.portRange, d.outboundInterface = opts["--host"], opts["--port-range"], opts["--bind-interface"]
+	if d.bindHost == "" {
+		d.bindHost = nrp.Host
+	}
+	if action != "restore" {
+		if (!d.server && (opts["--host"] != "" || d.portRange != "")) || d.server && d.bindHost != "0.0.0.0" && d.bindHost != nrp.Host {
+			return nil, bad
+		}
+		if err := nrp.ValidateOutboundInterface(d.outboundInterface); err != nil {
+			return nil, err
+		}
+		if d.portRange != "" {
+			if _, _, err := nrp.ParsePortRange(d.portRange); err != nil || opts["--port"] != "0" {
+				return nil, bad
+			}
+		}
+	}
 	d.cfg.Name = opts["--name"]
 	if !dedicatedName.MatchString(d.cfg.Name) || !filepath.IsAbs(d.home) || len(filepath.VolumeName(d.home)) != 2 || flags["--watch-parent"] {
 		return nil, bad
@@ -51,7 +69,7 @@ func windowsTUNCommand(role, action string, opts map[string]string, flags map[st
 		}
 		if s := opts["--port"]; s != "" {
 			v, err := strconv.ParseUint(s, 10, 16)
-			if err != nil || v == 0 || !d.server {
+			if err != nil || v == 0 && d.portRange == "" || !d.server {
 				return nil, bad
 			}
 			d.port = int(v)
@@ -96,6 +114,7 @@ func windowsTUNCommand(role, action string, opts map[string]string, flags map[st
 			}
 		}
 		out["plan"], out["endpoint"], out["allowed_ips"] = plan, d.endpoint, d.policy.Remote
+		out["outbound_interface"], out["host"], out["port_range"] = d.outboundInterface, d.bindHost, d.portRange
 	}
 	if !flags["--apply"] {
 		return out, nil
@@ -124,7 +143,11 @@ func runDedicatedTUN(role, action string, d dedicatedTUN) error {
 	if !nodeMatchesRole(n, role) || n.Device == d.endpoint {
 		return errors.New("IDENTITY_MISMATCH")
 	}
-	owner := fmt.Sprintf("Local\\NorainTUN-%x", sha256.Sum256([]byte(n.Network+"|"+n.Device+"|"+n.Fingerprint+"|"+strings.ToLower(d.cfg.Name))))
+	identityOwner, err := n.OperationOwner()
+	if err != nil {
+		return err
+	}
+	owner := fmt.Sprintf("Local\\NorainTUN-%x", sha256.Sum256([]byte(n.Network+"|"+n.Device+"|"+identityOwner+"|"+strings.ToLower(d.cfg.Name))))
 	if action == "restore" {
 		return requestTUNStop(owner)
 	}
@@ -134,16 +157,25 @@ func runDedicatedTUN(role, action string, d dedicatedTUN) error {
 		link := func(ctx context.Context, c net.Conn) error {
 			dev, e := netplane.OpenWindowsTUN(ctx, d.cfg, d.driver)
 			if e != nil {
+				if os.Getenv("NORAIN_TUN_DIAGNOSTICS") == "1" {
+					fmt.Fprintf(os.Stderr, "[norain-tun] adapter-open: %v\n", e)
+				}
 				return e
 			}
 			e = netplane.RunTunnel(ctx, dev, c, d.policy)
+			if e != nil && os.Getenv("NORAIN_TUN_DIAGNOSTICS") == "1" {
+				fmt.Fprintf(os.Stderr, "[norain-tun] packet-loop: %v\n", e)
+				if connected, ok := c.(interface{ ConnectionContext() context.Context }); ok {
+					fmt.Fprintf(os.Stderr, "[norain-tun] connection-cause: %v\n", context.Cause(connected.ConnectionContext()))
+				}
+			}
 			if ctx.Err() != nil {
 				e = nil
 			}
 			return errors.Join(e, dev.Close())
 		}
 		if !d.server {
-			exit, e := nrp.NewExitClient(n, d.endpoint, "quic")
+			exit, e := nrp.NewIPExitClient(n, d.endpoint, d.outboundInterface)
 			if e != nil {
 				return e
 			}
@@ -173,7 +205,10 @@ func runDedicatedTUN(role, action string, d dedicatedTUN) error {
 				stop()
 			}
 		}
-		e := nrp.ServeHostWithOptions(child, n, nrp.Host, d.port, func(nrp.Address) {}, nrp.ServiceOptions{EnableQUIC: true, IPHandler: handler})
+		if e := n.BindOutboundInterface(d.outboundInterface); e != nil {
+			return e
+		}
+		e := nrp.ServeHostWithOptions(child, n, d.bindHost, d.port, func(nrp.Address) {}, nrp.ServiceOptions{PortRange: d.portRange, EnableQUIC: true, IPHandler: handler})
 		stop()
 		active.Lock()
 		stopped = true

@@ -49,3 +49,9 @@ netplane-snapshot.json
 install-manifest.json
 
 /cmd/setup/*.exe
+
+*.nri
+/docs/原始对话记录.md
+/docs/norain4终极开发目标*.md
+managed.json
+maintenance-status.json

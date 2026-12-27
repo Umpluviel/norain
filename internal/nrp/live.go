@@ -161,12 +161,29 @@ func (s *Service) dialPeer(target, pathMode string) (*tls.Conn, string, string, 
 // peer/global isolation, and grant expiry, and re-verifies the grant after hook
 // registration so no revocation or isolation event in the check-to-subscribe window is missed.
 func (s *Service) bindGrantContext(parent context.Context, grant control.Grant, snap control.IsoSnapshot, peer, action string, conn net.Conn, closeOnCancel bool) (context.Context, func(), error) {
-	var ctx context.Context
-	var cancel context.CancelFunc
+	ctx, cancel := context.WithCancel(parent)
+	// A renewal may move the expiry while this stream is alive. At the old
+	// deadline, verify the exact grant again rather than cancelling a valid
+	// renewed session. Revocation hooks still cancel immediately.
 	if !grant.ExpiresAt.IsZero() {
-		ctx, cancel = context.WithDeadline(parent, grant.ExpiresAt)
-	} else {
-		ctx, cancel = context.WithCancel(parent)
+		go func() {
+			until := grant.ExpiresAt
+			for {
+				timer := time.NewTimer(max(time.Until(until), 0))
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				g, err := s.store.VerifyGrant(grant.ID, s.node.Network, peer, s.node.Device, action, snap, time.Now().UTC())
+				if err != nil || g.Generation != grant.Generation {
+					cancel()
+					return
+				}
+				until = g.ExpiresAt
+			}
+		}()
 	}
 	unsubGrant := s.store.OnGrantRevoked(grant.ID, func(control.RevocationEvent) {
 		cancel()
@@ -392,6 +409,16 @@ func (s *Service) handleFilePut(conn *tls.Conn, peer string, req Object) {
 	}
 
 	received = startOffset
+	progress := func() {
+		s.transferMu.Lock()
+		defer s.transferMu.Unlock()
+		if s.incoming == nil {
+			s.incoming = map[string]transfer.TaskState{}
+		}
+		s.incoming[finalPath] = transfer.TaskState{ID: taskID, Peer: peer, RemoteRel: targetRel, Direction: "receive", Status: "running", TotalBytes: totalSize, VerifiedBytes: received}
+	}
+	progress()
+	defer func() { s.transferMu.Lock(); delete(s.incoming, finalPath); s.transferMu.Unlock() }()
 	chunks := 0
 	for received < totalSize {
 		if s.isolated.Load() {
@@ -445,11 +472,17 @@ func (s *Service) handleFilePut(conn *tls.Conn, peer string, req Object) {
 			return
 		}
 		if _, err := f.Write(chunk); err != nil {
+			code := "IO_FAILED"
+			if transfer.IsDiskFull(err) {
+				code = "DISK_FULL"
+				received = transfer.MakeReceiptSpace(s.node.Home, f, startOffset, received)
+			}
 			_ = transfer.SyncAndClose(f)
-			replyErr("IO_FAILED")
+			replyErr(code)
 			return
 		}
 		received += int64(len(chunk))
+		progress()
 		chunks++
 	}
 	if received != totalSize {
@@ -537,7 +570,9 @@ func (s *Service) handleFilePut(conn *tls.Conn, peer string, req Object) {
 		done["operation_id"] = opID
 	}
 	refreshTransferDeadline(conn)
-	_ = Send(conn, done)
+	if Send(conn, done) == nil {
+		finishFrames(conn)
+	}
 }
 
 // handleFileGet streams an authorized file to peer over live TLS 1.3 (direct or E2E relay)
@@ -673,6 +708,7 @@ func (s *Service) handleFileGet(conn *tls.Conn, peer string, req Object) {
 			return
 		}
 	}
+	finishFrames(conn)
 }
 
 func resolveTaskEndpoints(task transfer.TaskState) (peer, remoteRel, localPath string) {
@@ -820,6 +856,14 @@ func (s *Service) finishTransferFailure(at *activeTransfer, taskState *transfer.
 		}
 		return nil, errors.New("CANCELLED")
 	}
+	if taskState.Queued && reason == "" && (s.serviceContext().Err() != nil || err != nil && err.Error() == "CHANNEL_FAILED") {
+		taskState.Status = "pending"
+		taskState.Error = "CHANNEL_FAILED"
+		if e := s.saveTransferTask(*taskState); e != nil {
+			return nil, e
+		}
+		return nil, err
+	}
 	if reason == "paused" || s.serviceContext().Err() != nil {
 		taskState.Status = "paused"
 		taskState.Error = ""
@@ -840,6 +884,7 @@ func (s *Service) finishTransferFailure(at *activeTransfer, taskState *transfer.
 
 func (s *Service) runSendStream(txCtx context.Context, at *activeTransfer, conn *tls.Conn, f *os.File, taskState *transfer.TaskState, opID, target, targetRel, usedPath, relayDev string, startOffset, size int64) (Object, error) {
 	buf := make([]byte, transfer.MaxChunkSize)
+	pace := transferPacer{mbps: taskState.LimitMbps}
 	sent := startOffset
 	chunks := 0
 	// Once the last byte is sent (also for empty or fully resumed files),
@@ -853,6 +898,10 @@ func (s *Service) runSendStream(txCtx context.Context, at *activeTransfer, conn 
 		if n > 0 {
 			if int64(n) > size-sent {
 				return s.finishTransferFailure(at, taskState, errors.New("INTEGRITY_MISMATCH"))
+			}
+			if !pace.wait(txCtx, n) {
+				taskState.VerifiedBytes = sent
+				return s.finishTransferFailure(at, taskState, errors.New("CANCELLED"))
 			}
 			if int64(n) == size-sent {
 				taskState.VerifiedBytes = sent
@@ -908,6 +957,7 @@ func (s *Service) runSendStream(txCtx context.Context, at *activeTransfer, conn 
 		}
 		return nil, errors.New("RESULT_UNKNOWN")
 	}
+	finishFrames(conn)
 	if code != "" {
 		taskState.VerifiedBytes = sent
 		return s.finishTransferFailure(at, taskState, errors.New(code))
@@ -933,6 +983,7 @@ func (s *Service) runSendStream(txCtx context.Context, at *activeTransfer, conn 
 }
 
 func (s *Service) runGetStream(txCtx context.Context, at *activeTransfer, conn *tls.Conn, stageStore *transfer.StagingStore, stageHandle *transfer.StagingHandle, f *os.File, taskState *transfer.TaskState, target, srcRel, dstPath, usedPath, relayDev string, startOffset, totalSize int64, wantHash string) (Object, error) {
+	pace := transferPacer{mbps: taskState.LimitMbps}
 	received := startOffset
 	chunks := 0
 	for received < totalSize {
@@ -955,6 +1006,9 @@ func (s *Service) runGetStream(txCtx context.Context, at *activeTransfer, conn *
 			_ = stageStore.UpdateMeta(stageHandle, wantHash, totalSize)
 			taskState.VerifiedBytes = received
 			return s.finishTransferFailure(at, taskState, errors.New("CHANNEL_FAILED"))
+		}
+		if !pace.wait(txCtx, len(chunk)) {
+			continue
 		}
 		if received+int64(len(chunk)) > totalSize {
 			_ = f.Close()
@@ -983,6 +1037,7 @@ func (s *Service) runGetStream(txCtx context.Context, at *activeTransfer, conn *
 		taskState.VerifiedBytes = received
 		return s.finishTransferFailure(at, taskState, errors.New("INVALID_LENGTH"))
 	}
+	finishFrames(conn)
 	if err := transfer.SyncAndClose(f); err != nil {
 		taskState.VerifiedBytes = received
 		return s.finishTransferFailure(at, taskState, errors.New("IO_FAILED"))
@@ -1311,6 +1366,9 @@ func downloadTargetKey(path string) string {
 // resumeTransferTask re-validates preconditions, handshakes with the peer, and spawns
 // a background transfer worker tracked by s.transferWG only after peer confirmation.
 func (s *Service) resumeTransferTask(taskID string) (Object, error) {
+	return s.resumeTask(taskID, false)
+}
+func (s *Service) resumeTask(taskID string, automatic bool) (Object, error) {
 	if taskID == "" {
 		return nil, errors.New("INVALID_ARGUMENT")
 	}
@@ -1372,6 +1430,9 @@ func (s *Service) resumeTransferTask(taskID string) (Object, error) {
 		return nil, errors.New("INVALID_STATE")
 	}
 
+	if automatic && (!task.Queued || task.Status != "pending") {
+		return nil, errors.New("BUSY")
+	}
 	if task.Status == "unknown" || task.Status == "committing" {
 		reconciled, _, reachable, qErr := s.reconcileUnknownTask(task)
 		if !reachable {
@@ -1397,6 +1458,11 @@ func (s *Service) resumeTransferTask(taskID string) (Object, error) {
 
 	switch task.Direction {
 	case "send":
+		if task.Queued {
+			if info, e := os.Lstat(localPath); e != nil || !info.Mode().IsRegular() {
+				return nil, errors.New("IO_FAILED")
+			}
+		}
 		hash, size, err := transfer.FileDigest(localPath)
 		if err != nil {
 			return nil, err
@@ -1412,6 +1478,7 @@ func (s *Service) resumeTransferTask(taskID string) (Object, error) {
 		if err != nil {
 			return nil, err
 		}
+		defer s.watchTLS(conn)()
 		stopConn = context.AfterFunc(txCtx, func() { _ = conn.Close() })
 
 		opID := ID()
@@ -1534,6 +1601,7 @@ func (s *Service) resumeTransferTask(taskID string) (Object, error) {
 		if err != nil {
 			return nil, err
 		}
+		defer s.watchTLS(conn)()
 		stopConn = context.AfterFunc(txCtx, func() { _ = conn.Close() })
 
 		refreshTransferDeadline(conn)
@@ -1652,7 +1720,7 @@ func (s *Service) resumeTransferTask(taskID string) (Object, error) {
 
 // sendFileLive streams a local file to target over NRP mTLS (direct or E2E relay)
 // with prefix-verified resume, persistent queue tracking, live cancellation, and per-chunk idle timeout.
-func (s *Service) sendFileLive(target, srcPath, targetRel, pathMode, taskID string) (Object, error) {
+func (s *Service) sendFileLive(target, srcPath, targetRel, pathMode, taskID string, limit int) (Object, error) {
 	pathMode = transferPathMode(pathMode, "")
 	if pathMode == "" {
 		return nil, errors.New("INVALID_ARGUMENT")
@@ -1678,8 +1746,8 @@ func (s *Service) sendFileLive(target, srcPath, targetRel, pathMode, taskID stri
 
 	opID := ID()
 	taskState := transfer.TaskState{
-		ID:           taskID,
-		Direction:    "send",
+		ID:        taskID,
+		Direction: "send", LimitMbps: limit,
 		Source:       srcPath,
 		TargetRel:    target + ":" + targetRel,
 		Peer:         target,
@@ -1703,6 +1771,7 @@ func (s *Service) sendFileLive(target, srcPath, targetRel, pathMode, taskID stri
 		return failTask(err)
 	}
 	defer conn.Close()
+	defer s.watchTLS(conn)()
 	stopConn := context.AfterFunc(txCtx, func() { _ = conn.Close() })
 	defer stopConn()
 
@@ -1773,7 +1842,7 @@ func (s *Service) sendFileLive(target, srcPath, targetRel, pathMode, taskID stri
 // getFileLive downloads a file from target over NRP mTLS (direct or E2E relay)
 // with target locking, prefix-verified resume, persistent queue tracking, live cancellation,
 // per-chunk idle timeout, and atomic no-overwrite commit.
-func (s *Service) getFileLive(target, srcRel, dstPath, pathMode, taskID string) (Object, error) {
+func (s *Service) getFileLive(target, srcRel, dstPath, pathMode, taskID string, limit int) (Object, error) {
 	pathMode = transferPathMode(pathMode, "")
 	if pathMode == "" {
 		return nil, errors.New("INVALID_ARGUMENT")
@@ -1805,8 +1874,8 @@ func (s *Service) getFileLive(target, srcRel, dstPath, pathMode, taskID string) 
 
 	opID := ID()
 	taskState := transfer.TaskState{
-		ID:          taskID,
-		Direction:   "get",
+		ID:        taskID,
+		Direction: "get", LimitMbps: limit,
 		Source:      target + ":" + srcRel,
 		TargetRel:   dstPath,
 		Peer:        target,
@@ -1849,6 +1918,7 @@ func (s *Service) getFileLive(target, srcRel, dstPath, pathMode, taskID string) 
 		return failTask(err)
 	}
 	defer conn.Close()
+	defer s.watchTLS(conn)()
 	stopConn := context.AfterFunc(txCtx, func() { _ = conn.Close() })
 	defer stopConn()
 
@@ -2088,4 +2158,34 @@ func (s *Service) handleTunnelOpen(conn *tls.Conn, peer string, req Object) {
 	_, _ = io.Copy(conn, up)
 	_ = conn.Close()
 	<-doneCopy
+}
+
+// Pace payload bytes on the initiating node. Carry timer jitter across chunks,
+// but do not build up burst credit while a connection is stalled.
+type transferPacer struct {
+	mbps int
+	next time.Time
+}
+
+func (p *transferPacer) wait(ctx context.Context, n int) bool {
+	if p.mbps <= 0 {
+		return true
+	}
+	now := time.Now()
+	if p.next.Before(now.Add(-20 * time.Millisecond)) {
+		p.next = now
+	}
+	p.next = p.next.Add(time.Duration(n) * 8 * time.Second / (time.Duration(p.mbps) * 1000000))
+	d := time.Until(p.next)
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }

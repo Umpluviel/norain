@@ -30,7 +30,7 @@ func sendFrame(w io.Writer, values ...string) error {
 }
 func receiveFrame(line string) (string, input, error) {
 	fields := strings.Split(line, "\t")
-	if len(fields) != 9 {
+	if len(fields) != 9 && len(fields) != 10 {
 		return "", input{}, errors.New("INVALID_FRAME")
 	}
 	var f input
@@ -41,6 +41,13 @@ func receiveFrame(line string) (string, input, error) {
 			return "", input{}, errors.New("INVALID_FRAME")
 		}
 		*dst = strings.TrimSpace(string(b))
+	}
+	if len(fields) == 10 {
+		b, e := base64.StdEncoding.DecodeString(fields[9])
+		if e != nil || strings.ContainsRune(string(b), 0) {
+			return "", input{}, errors.New("INVALID_FRAME")
+		}
+		f.OutboundInterface = strings.TrimSpace(string(b))
 	}
 	return action, f, nil
 }
@@ -77,7 +84,13 @@ func runTk(exe string, script []byte, f input) error {
 	c := controller{lifetime: ctx}
 	scan := bufio.NewScanner(out)
 	scan.Buffer(make([]byte, 1024), 256<<10)
-	err = sendFrame(in, f.Home, f.Locator, f.Port, f.Endpoint, f.Listen, f.Allow, f.Protocol, f.Config, strings.Join(protocols, "\n"))
+	choices := outboundInterfaces(f.OutboundInterface)
+	var labels, names []string
+	for _, choice := range choices {
+		labels = append(labels, choice.Label)
+		names = append(names, choice.Name)
+	}
+	err = sendFrame(in, f.Home, f.Locator, f.Port, f.Endpoint, f.Listen, f.Allow, f.Protocol, f.Config, strings.Join(protocols, "\n"), f.OutboundInterface, strings.Join(labels, "\n"), strings.Join(names, "\n"))
 	for err == nil && scan.Scan() {
 		action, x, e := receiveFrame(scan.Text())
 		if e != nil {

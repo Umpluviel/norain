@@ -111,7 +111,7 @@ func (n *Node) readState() (state, error) {
 	}
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
-	if len(b) >= 2<<20 || dec.Decode(&s) != nil || dec.Decode(&struct{}{}) != io.EOF || s.Owner != n.Fingerprint || s.Current.validate(n) != nil || s.Previous != nil && s.Previous.validate(n) != nil || s.Revision < 0 || len(s.History) > 4096 {
+	if len(b) >= 2<<20 || dec.Decode(&s) != nil || dec.Decode(&struct{}{}) != io.EOF || !n.certificateOwnerMatches(s.Owner) || s.Current.validate(n) != nil || s.Previous != nil && s.Previous.validate(n) != nil || s.Revision < 0 || len(s.History) > 4096 {
 		return state{}, errors.New("INVALID_SETTINGS")
 	}
 	seen := map[string]bool{}

@@ -129,7 +129,9 @@ func sampleChannel(home, name, network string) overviewChannel {
 		if p, ok := sample.Paths[kind]; ok && p.used() {
 			row := overviewPath{Path: kind, Connected: p.Connected, Active: p.Active, Sent: p.Sent, Received: p.Received}
 			if kind == "nrp" {
-				row.Device = overviewAlias(network, sample.Endpoint)
+				if !result.multipleExits {
+					row.Device = overviewAlias(network, sample.Endpoint)
+				}
 				row.Transport = "unknown"
 				if p.Transport == "tcp" || p.Transport == "quic" {
 					row.Transport = p.Transport

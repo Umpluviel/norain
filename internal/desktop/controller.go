@@ -16,10 +16,34 @@ import (
 
 	"norain.local/norain/internal/app"
 	"norain.local/norain/internal/nrp"
+	"norain.local/norain/internal/routing"
 )
 
-type input struct{ Home, Locator, Port, Endpoint, Listen, Allow, Protocol, Config string }
+const profileProtocol = "HY2 / Trojan 配置"
+
+type input struct {
+	OutboundInterface                                                                               string
+	Scope, TTL, Queue                                                                               string
+	Decision                                                                                        panelRow
+	Selected                                                                                        memberRow
+	MemberName, MemberNote                                                                          string
+	systemProxy                                                                                     bool
+	useBackup                                                                                       bool
+	backupHome, backupExit, failAfter, recoverAfter                                                 string
+	profileCA, profilePassword                                                                      string
+	Home, Locator, Port, Endpoint, Listen, Allow, Protocol, Config                                  string
+	Bind, Device, Member, InviteFile, InvitePort, Peer, Limit, Paths, Task, Grant, Page, ExitPolicy string
+}
 type view struct {
+	Routing                                                  string
+	Mine, Decisions                                          []panelRow
+	MineHint, DecisionHint                                   string
+	ManagedClient                                            bool
+	Members                                                  []memberRow
+	PairStatus                                               string
+	MemberHint                                               string
+	SystemProxy, ForwardOwned                                bool
+	Tasks, Grants                                            []panelRow
 	Mode, Summary                                            string
 	Node, Forward, Carrier, Upload, Download, Detail, Notice string
 	UpRate, DownRate                                         float64
@@ -86,7 +110,7 @@ func (j *job) stop() error {
 	select {
 	case err := <-j.done:
 		*j = job{}
-		if errors.Is(err, context.Canceled) {
+		if err == context.Canceled {
 			return nil
 		}
 		return err
@@ -96,17 +120,21 @@ func (j *job) stop() error {
 }
 
 type controller struct {
-	preview              *app.DesktopForwardPlan
-	lifetime             context.Context
-	node, forward        job
-	home, notice, detail string
-	previous             counters
+	nodeInterface, runningInterface                      string
+	runningSystemProxy                                   bool
+	preview, runningProfile, runningPair, runningRouting *app.DesktopForwardPlan
+	lifetime                                             context.Context
+	node, forward, invite                                job
+	home, notice, detail                                 string
+	previous                                             counters
 }
 
 func (c *controller) close() error {
-	return errors.Join(c.forward.stop(), c.node.stop())
+	return errors.Join(c.invite.stop(), c.forward.stop(), c.node.stop())
 }
-func (c *controller) owned() bool { return c.node.done != nil || c.forward.done != nil }
+func (c *controller) owned() bool {
+	return c.node.done != nil || c.forward.done != nil || c.invite.done != nil
+}
 
 func port(text string) (int, error) {
 	n, e := strconv.ParseUint(text, 10, 16)
@@ -116,16 +144,54 @@ func port(text string) (int, error) {
 	return int(n), nil
 }
 func (f input) forwardOptions() (map[string]string, error) {
+	opts, err := f.applicationOptions()
+	if err == nil && f.systemProxy {
+		opts["--system-proxy"] = "true"
+	}
+	return opts, err
+}
+func (f input) applicationOptions() (map[string]string, error) {
+	if f.OutboundInterface != "" && f.Protocol != protocols[0] {
+		return nil, errors.New("BOUND_INTERFACE_REQUIRES_TCP")
+	}
+	if f.useBackup && (f.Protocol != protocols[0] || f.backupExit == "" || f.failAfter == "" || f.recoverAfter == "") {
+		return nil, errors.New("INVALID_EXIT_PAIR")
+	}
 	if _, err := port(f.Listen); err != nil {
 		return nil, err
+	}
+	if f.Protocol == profileProtocol {
+		if f.Config == "" {
+			return nil, errors.New("INVALID_PROXY_PROFILE")
+		}
+		opts := map[string]string{"--profile": f.Config, "--listen": net.JoinHostPort(nrp.Host, f.Listen)}
+		if f.Home != "" {
+			opts["--home"] = f.Home
+		}
+		if f.profileCA != "" {
+			opts["--ca"] = f.profileCA
+		}
+		return opts, nil
 	}
 	if f.Allow == "" || f.Endpoint == "" {
 		return nil, errors.New("MISSING_TARGET")
 	}
 	opts := map[string]string{"--home": f.Home, "--listen": net.JoinHostPort(nrp.Host, f.Listen), "--allow": f.Allow, "--endpoint": f.Endpoint, "--protocol": "nrp"}
+	if f.OutboundInterface != "" {
+		opts["--bind-interface"] = f.OutboundInterface
+	}
 	switch f.Protocol {
 	case protocols[0]:
 		opts["--transport"] = "tcp"
+		if f.useBackup {
+			opts["--on-failure"] = "backup"
+			opts["--backup-exit"] = f.backupExit
+			if f.backupHome != "" {
+				opts["--backup-home"] = f.backupHome
+			}
+			opts["--fail-after"] = f.failAfter
+			opts["--recover-after"] = f.recoverAfter
+		}
 	case protocols[1]:
 		opts["--transport"] = "quic"
 	case protocols[2]:
@@ -152,9 +218,92 @@ func (c *controller) startNode(f input) error {
 	if err != nil {
 		return err
 	}
-	return c.node.start(c.lifetime, func(ctx context.Context, ready func(string)) error {
-		return nrp.ServeHost(ctx, n, nrp.Host, p, func(a nrp.Address) { ready(net.JoinHostPort(a.Host, strconv.Itoa(a.Port))) })
+	if err = n.BindOutboundInterface(f.OutboundInterface); err != nil {
+		return err
+	}
+	err = c.node.start(c.lifetime, func(ctx context.Context, ready func(string)) error {
+		bind := nrp.Host
+		if f.Bind == "0.0.0.0" {
+			bind = f.Bind
+		}
+		return nrp.ServeHost(ctx, n, bind, p, func(a nrp.Address) { ready(net.JoinHostPort(a.Host, strconv.Itoa(a.Port))) })
 	})
+	if err == nil {
+		c.nodeInterface = f.OutboundInterface
+	}
+	return err
+}
+
+// publicConnect authenticates an explicitly selected static exit without the
+// reverse callback used by directory registration. It never grants access.
+func (c *controller) publicConnect(f input, n *nrp.Node) (string, error) {
+	a, err := validLocator(f.Locator)
+	if err != nil || !routing.PublicTarget(net.JoinHostPort(a.Host, strconv.Itoa(a.Port))) || net.ParseIP(a.Host) == nil {
+		return "", errors.New("PUBLIC_EXIT_ADDRESS_REQUIRED")
+	}
+	if f.Protocol != protocols[0] {
+		return "", errors.New("BOUND_INTERFACE_REQUIRES_TCP")
+	}
+	if c.node.done != nil && c.nodeInterface != f.OutboundInterface {
+		return "", errors.New("OUTBOUND_INTERFACE_CHANGED")
+	}
+	if err = n.BindOutboundInterface(f.OutboundInterface); err != nil {
+		return "", err
+	}
+	conn, err := n.DialHost(a.Device, a.Host, a.Port)
+	if err != nil {
+		return "", err
+	}
+	state, source := conn.ConnectionState(), conn.NetConn().LocalAddr().String()
+	conn.Close()
+	if len(state.PeerCertificates) == 0 {
+		return "", errors.New("IDENTITY_MISMATCH")
+	}
+	role, err := nrp.CertRole(state.PeerCertificates[0])
+	if err != nil || role != "server" {
+		return "", errors.New("IDENTITY_MISMATCH")
+	}
+	if _, err = n.AddStaticPeer(f.Locator); err != nil {
+		return "", err
+	}
+	started := c.node.done == nil
+	if started {
+		if err = c.startNode(f); err != nil {
+			return "", err
+		}
+	}
+	x, err := nrp.NewExitClient(n, a.Device, "tcp")
+	if err != nil {
+		if started {
+			_ = c.node.stop()
+		}
+		return "", err
+	}
+	defer x.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	caps, err := x.Capabilities(ctx)
+	if err == nil && !caps.TCP {
+		err = errors.New("EXIT_TCP_DISABLED")
+	}
+	if err != nil {
+		if started {
+			_ = c.node.stop()
+		}
+		return "", err
+	}
+	grant := "已授权，可预览并启动代理"
+	if err = x.CheckTCPExit(ctx); err != nil {
+		if err.Error() != "GRANT_REQUIRED" {
+			if started {
+				_ = c.node.stop()
+			}
+			return "", err
+		}
+		grant = "尚未授权，请到传输页申请 TCP 出口"
+	}
+	c.detail = "公网出口 " + f.Locator + "\nTLS 1.3 · 服务器身份已核验 · 来源 " + source + "\n" + grant
+	return "公网连接成功 · " + interfaceLabel(f.OutboundInterface) + " · " + grant, nil
 }
 func validLocator(s string) (nrp.Address, error) {
 	a, e := nrp.ParseAddress(s)
@@ -165,6 +314,16 @@ func validLocator(s string) (nrp.Address, error) {
 }
 
 func (c *controller) act(action string, f input) (string, error) {
+	if c.node.done != nil && c.nodeInterface != f.OutboundInterface && (action == "connect" || action == "publicConnect" || action == "plan" || action == "proxy") {
+		return "", errors.New("OUTBOUND_INTERFACE_CHANGED")
+	}
+	if action == "recoverProxy" {
+		if c.forward.done != nil {
+			return "", errors.New("SYSTEM_PROXY_BUSY")
+		}
+		_, err := app.Execute("C1", []string{"proxy", "recover", "--yes"})
+		return "已检查系统代理，当前没有待恢复的 Norain 设置", err
+	}
 	if action == "disconnect" {
 		if !c.owned() {
 			return "", errors.New("NOT_OWNED")
@@ -175,17 +334,30 @@ func (c *controller) act(action string, f input) (string, error) {
 		if c.forward.done == nil {
 			return "", errors.New("NOT_OWNED")
 		}
-		return "本窗口的代理已停止", c.forward.stop()
+		text := "本窗口的代理已停止"
+		if c.runningSystemProxy {
+			text += "，已完成系统代理恢复检查"
+		}
+		return text, c.forward.stop()
+	}
+	if action == "create" || action == "join" || action == "invite" || action == "host" || action == "cancelInvite" || strings.HasPrefix(action, "permissions:") || strings.HasPrefix(action, "members:") || strings.HasPrefix(action, "files:") {
+		return c.panelAction(action, f)
 	}
 	module := "mesh"
 	if action == "proxy" || action == "plan" {
 		module = "proxy"
 	}
-	n, err := app.DesktopClient(f.Home, module)
-	if err != nil {
-		return "", err
+	var n *nrp.Node
+	var err error
+	if f.Protocol != profileProtocol || module != "proxy" {
+		n, err = app.DesktopClient(f.Home, module)
+		if err != nil {
+			return "", err
+		}
 	}
 	switch action {
+	case "publicConnect":
+		return c.publicConnect(f, n)
 	case "start":
 		if err = c.startNode(f); err != nil {
 			return "", err
@@ -256,10 +428,13 @@ func (c *controller) act(action string, f input) (string, error) {
 			return "", err
 		}
 		args := []string{"proxy", "forward", "--dry-run"}
-		for _, key := range []string{"--home", "--config", "--protocol", "--transport", "--listen", "--endpoint", "--allow"} {
+		for _, key := range []string{"--home", "--config", "--protocol", "--transport", "--listen", "--endpoint", "--allow", "--profile", "--ca", "--on-failure", "--backup-exit", "--backup-home", "--fail-after", "--recover-after", "--bind-interface"} {
 			if v := opts[key]; v != "" {
 				args = append(args, key, v)
 			}
+		}
+		if f.systemProxy {
+			args = append(args, "--system-proxy")
 		}
 		if opts["--udp"] == "true" {
 			args = append(args, "--udp")
@@ -273,7 +448,11 @@ func (c *controller) act(action string, f input) (string, error) {
 		}
 		if action == "plan" {
 			c.preview = plan
-			return "校验通过   " + f.Protocol + "   ·   " + plan.Preview, nil
+			mode := "仅应用代理"
+			if f.systemProxy {
+				mode = "将修改 Windows 系统代理"
+			}
+			return "校验通过   " + mode + "   ·   " + f.Protocol + "   ·   " + plan.Preview, nil
 		}
 		if !c.preview.Matches(plan) {
 			return "", errors.New("PREVIEW_CHANGED")
@@ -281,8 +460,30 @@ func (c *controller) act(action string, f input) (string, error) {
 		// The displayed plan has its own counters. A later run needs a fresh preview.
 		selected := c.preview
 		c.preview = nil
-		if err = c.forward.start(c.lifetime, selected.Serve); err != nil {
+		serve := selected.Serve
+		if f.Protocol == profileProtocol {
+			password := f.profilePassword
+			serve = func(ctx context.Context, ready func(string)) error {
+				return selected.ServeProfile(ctx, password, ready)
+			}
+		}
+		if err = c.forward.start(c.lifetime, serve); err != nil {
 			return "", err
+		}
+		c.runningInterface = f.OutboundInterface
+		if f.Protocol == profileProtocol {
+			c.runningProfile = selected
+		} else {
+			c.runningProfile = nil
+		}
+		c.runningPair = nil
+		c.runningRouting = selected
+		if f.useBackup {
+			c.runningPair = selected
+		}
+		c.runningSystemProxy = f.systemProxy
+		if c.runningSystemProxy {
+			return "当前用户的 Windows 系统代理已启用   " + c.forward.address + "   ·   停止代理时恢复", nil
 		}
 		return "代理正在监听 " + c.forward.address + "   ·   未修改系统代理", nil
 	}
@@ -293,23 +494,53 @@ func message(err error) string {
 	if os.IsNotExist(err) {
 		return "请指定已签发的客户端身份目录，并检查配置文件路径"
 	}
-	code := strings.SplitN(err.Error(), ":", 2)[0]
+	code := strings.SplitN(strings.SplitN(err.Error(), "\n", 2)[0], ":", 2)[0]
 	hint := map[string]string{
-		"INVALID_ADDRESS":    "请输入 设备名@主机:端口，例如 S1@127.0.0.1:39101",
-		"INVALID_PORT":       "端口范围为 0 至 65535，0 表示自动分配",
-		"MISSING_TARGET":     "请填写出口与允许的目标地址及端口",
-		"ALREADY_RUNNING":    "本窗口已启动该服务，请先停止再修改设置",
-		"NOT_OWNED":          "本窗口没有启动该服务，外部服务不会被停止",
-		"NOT_RUNNING":        "请先启动客户端节点",
-		"INVALID_ARGUMENT":   "请核对地址、协议与允许列表",
-		"LOCAL_CONFLICT":     "端口或身份目录已占用，请检查其他进程",
-		"GRANT_REQUIRED":     "请先向出口节点申请授权",
-		"MODULE_DISABLED":    "对应模块已关闭，请检查模块配置",
-		"IDENTITY_MISMATCH":  "请选择客户端身份并核对目标设备",
-		"TARGET_UNAVAILABLE": "目标节点不可达，请检查地址与服务状态",
-		"POLICY_DENIED":      "当前操作被策略拒绝",
-		"PREVIEW_CHANGED":    "设置未预览或已变化，请重新预览再启动",
-		"HOME_BUSY":          "请先断开本窗口的服务，再切换身份目录",
+		"PUBLIC_EXIT_ADDRESS_REQUIRED":   "公网连接需填写 设备名@公网数字IP:端口；私网组网请使用组网注册",
+		"OUTBOUND_INTERFACE_UNAVAILABLE": "所选网卡不存在、已离线或没有匹配地址，请断开后重新选择",
+		"OUTBOUND_INTERFACE_AMBIGUOUS":   "所选网卡有多个可用来源地址，无法确定出站地址",
+		"OUTBOUND_INTERFACE_CHANGED":     "节点正在使用另一网卡，请先断开，再选择网卡并重新连接",
+		"BOUND_INTERFACE_REQUIRES_TCP":   "选择网卡时请使用 NRP / TCP；其他协议请切回默认选路",
+		"BOUND_PEER_REQUIRES_NUMERIC_IP": "固定网卡的公网出口必须填写数字 IP，不能使用域名",
+		"EXIT_TCP_DISABLED":              "服务器已认证，但尚未启用 TCP 出口策略",
+		"APPLICATION_REQUIRED":           "请填写配置中已有的应用标签，再解释对应规则",
+		"INVALID_CONFIG":                 "分流配置无效，请核对预设出口、应用 PID、规则和 DNS 地址",
+		"INVALID_EXIT_PAIR":              "主备出口需要 NRP / TCP、不同的主备设备名和 1–3600 秒等待时间",
+		"MEMBER_REMOVED":                 "该设备已移出，请刷新后重新邀请",
+		"STALE_GENERATION":               "设备身份已变化，请重新选择并核对指纹",
+		"INVALID_STATE":                  "当前成员状态不允许此操作，请刷新后重试",
+		"SYSTEM_PROXY_UNCONFIRMED":       "Windows 未确认本次代理，已恢复设置。请取消系统代理选项，改用应用代理",
+		"SYSTEM_PROXY_CONFLICT":          "已有系统代理或自动配置脚本，保留原设置。请取消系统代理选项后重试",
+		"SYSTEM_PROXY_BUSY":              "请先停止正在管理系统代理的实例",
+		"SYSTEM_PROXY_PENDING":           "检测到待恢复的系统代理设置，请先点“恢复系统代理”",
+		"SYSTEM_PROXY_CHANGED":           "其他程序已修改系统代理，已保留更改。请核对 Windows 代理设置",
+		"SYSTEM_PROXY_GUARD":             "代理恢复进程不可用，已停止启动或运行。请核对系统代理设置",
+		"SYSTEM_PROXY_RECOVERY":          "无法确认已恢复。请点“恢复系统代理”并检查 Windows 设置",
+		"INVALID_LEGACY_CONFIG":          "请选择 Norain 2.6 客户端的 cfg.toml，核对代理和分流字段",
+		"LEGACY_NOT_FOUND":               "无法读取旧版客户端文件，请选择 cfg.toml",
+		"INVALID_PROXY_PROFILE":          "请先迁移 2.6 配置或选择有效的新版代理配置",
+		"CREDENTIAL_REQUIRED":            "请在设置中输入出口密码，密码只在本次启动使用",
+		"CA_REQUIRED":                    "此配置要求验证自定义证书，请先在设置中选择 CA 文件",
+		"INVALID_CA":                     "无法读取有效的 CA 证书，请重新选择",
+		"INVALID_ADDRESS":                "请输入 设备名@主机:端口，例如 S1@127.0.0.1:39101",
+		"INVALID_PORT":                   "端口范围为 0 至 65535，0 表示自动分配",
+		"ALREADY_EXISTS":                 "目录、邀请文件或设备名已存在，请使用新名称",
+		"INVITE_EXPIRED":                 "邀请已过期，请重新邀请",
+		"INVALID_INVITE":                 "邀请已失效，请向网络所有者索取新邀请",
+		"MISSING_TARGET":                 "请填写出口与允许的目标地址及端口",
+		"DISK_FULL":                      "接收端空间不足，释放空间后请核对任务并继续",
+		"ALREADY_RUNNING":                "本窗口已启动该服务，请先停止再修改设置",
+		"NOT_OWNED":                      "本窗口没有启动该服务，外部服务不会被停止",
+		"NOT_RUNNING":                    "请先启动客户端节点",
+		"INVALID_ARGUMENT":               "请核对地址、协议与允许列表",
+		"LOCAL_CONFLICT":                 "端口或身份目录已占用，请检查其他进程",
+		"GRANT_REQUIRED":                 "请先向出口节点申请授权",
+		"MODULE_DISABLED":                "对应模块已关闭，请检查模块配置",
+		"IDENTITY_MISMATCH":              "请选择客户端身份并核对目标设备",
+		"TARGET_UNAVAILABLE":             "目标节点不可达，请检查地址与服务状态",
+		"POLICY_DENIED":                  "当前操作被策略拒绝",
+		"PREVIEW_CHANGED":                "设置未预览或已变化，请重新预览再启动",
+		"HOME_BUSY":                      "请先断开本窗口的服务，再切换身份目录",
 	}[code]
 	if hint != "" {
 		return hint + "  ·  " + code
@@ -339,8 +570,11 @@ func rate(n float64) string {
 	return fmt.Sprintf("%.0f B/s", n)
 }
 func (c *controller) update(action string, f input) view {
-	if err := errors.Join(c.node.reap(), c.forward.reap()); err != nil {
+	inviting := c.invite.done != nil
+	if err := errors.Join(c.node.reap(), c.forward.reap(), c.invite.reap()); err != nil {
 		c.notice = message(err)
+	} else if inviting && c.invite.done == nil {
+		c.notice = "已签发设备身份，请在新设备上启动节点"
 	}
 	home, err := filepath.Abs(f.Home)
 	if f.Home == "" || err != nil {
@@ -362,18 +596,50 @@ func (c *controller) update(action string, f input) view {
 		}
 	}
 	f.Home = home
-	if action != "refresh" && home != "" && !strings.HasPrefix(action, "mode:") {
+	standalone := action == "recoverProxy" || f.Protocol == profileProtocol && (action == "plan" || action == "proxy") || action == "stopProxy" || action == "disconnect"
+	if action != "refresh" && (home != "" || standalone) && !strings.HasPrefix(action, "mode:") {
 		c.notice, err = c.act(action, f)
 		if err != nil {
 			c.notice = message(err)
 		}
 	}
-	v := view{Mode: "both", Summary: summary("both", nil), Node: "未选择客户端身份", Forward: "—", Carrier: "—", Notice: c.notice, Detail: c.detail, Owned: c.owned(), UpRate: -1, DownRate: -1, Upload: "—", Download: "—"}
+	v := view{Mode: "both", Summary: summary("both", nil), Node: "未选择客户端身份", Forward: "—", Carrier: "—", Notice: c.notice, Detail: c.detail, Owned: c.owned(), UpRate: -1, DownRate: -1, Upload: "—", Download: "—", Routing: "最近连接：暂无分流记录"}
+	if c.forward.address == "" {
+		c.runningRouting = nil
+	}
+	if r := c.runningRouting.RoutingSnapshot(); r != nil {
+		exit := r.ActualExit
+		if exit == "" {
+			exit = "未确认"
+		}
+		v.Routing = fmt.Sprintf("最近 %s %s · %s · 出口 %s\nDNS %s · 规则 %s/%d", r.Application, r.Action, r.State, exit, r.DNS, r.Source, r.Rule)
+	}
+	v.ForwardOwned = c.forward.done != nil
+	v.SystemProxy = v.ForwardOwned && c.runningSystemProxy
+	if c.forward.done == nil {
+		c.runningPair = nil
+		c.runningSystemProxy = false
+		c.runningProfile = nil
+	}
+	if c.runningProfile != nil {
+		carrier, sent, received, active, last := c.runningProfile.ProfileStats()
+		v.Forward = fmt.Sprintf("运行中   %s   ·   %d 会话", c.forward.address, active)
+		v.Carrier = strings.ToUpper(carrier)
+		if last != "" {
+			v.Forward += "   " + last
+		}
+		v.Summary = fmt.Sprintf("应用代理    发 %d B    收 %d B", sent, received)
+		c.updateRates(&v, sent, received)
+	}
 	if home == "" {
 		return v
 	}
 	n, err := nrp.Load(home)
 	if err != nil {
+		if c.runningProfile != nil || f.Protocol == profileProtocol {
+			v.Node = "独立应用代理 · 未加入设备网络"
+			return v
+		}
 		v.Node = message(err)
 		return v
 	}
@@ -385,6 +651,12 @@ func (c *controller) update(action string, f input) view {
 		v.Node = message(err)
 		return v
 	}
+	if f.Page == "permissions" {
+		loadPermissions(&v, n, role, f)
+	}
+	if f.Page == "members" {
+		v.Members, v.MemberHint = memberRows(n, c.node.done != nil)
+	}
 	if selected, ok := strings.CutPrefix(action, "mode:"); ok {
 		if err = changeMode(home, selected); err != nil {
 			v.Notice = "无法保存显示偏好"
@@ -393,26 +665,38 @@ func (c *controller) update(action string, f input) view {
 		}
 	}
 	v.Mode = readMode(home)
-	v.Summary = summary(v.Mode, nil)
+	if c.runningProfile == nil {
+		v.Summary = summary(v.Mode, nil)
+	}
 	rep, err := app.Execute(role, []string{"monitor", "overview", "--home", home})
 	if err != nil {
 		v.Node = message(err)
 		return v
 	}
-	v.Summary = summary(v.Mode, rep["accounting"])
+	if c.runningProfile == nil {
+		v.Summary = summary(v.Mode, rep["accounting"])
+	}
 	node, _ := rep["nrp"].(map[string]any)
 	state := map[any]string{"stopped": "未启动", "unknown": "状态未知", "running": "运行中"}
 	v.Node = n.Device + "   ·   " + state[node["state"]]
 	if node["isolated"] == true {
 		v.Node += "   ·   已隔离"
 	}
+	if f.Page == "files" {
+		v.Tasks, v.Grants = panelRows(role, home)
+	}
 	if n.IsServer() {
-		v.Node += "   ·   服务端只读"
+		if c.node.done != nil {
+			v.Node += "   ·   " + c.node.address
+		} else {
+			v.Node += "   ·   服务端只读"
+		}
 		return v
 	}
 	if node["state"] == "running" {
 		if c.node.address != "" {
 			v.Node += "   " + c.node.address
+			v.Node += "\n出站 " + interfaceLabel(c.nodeInterface)
 		} else {
 			v.Node += "   ·   外部启动"
 		}
@@ -429,6 +713,9 @@ func (c *controller) update(action string, f input) view {
 				v.Node += "   ·   目录 " + strings.Join(names, ", ")
 			}
 		}
+	}
+	if c.runningProfile != nil {
+		return v
 	}
 	var forward struct {
 		State     string
@@ -447,6 +734,7 @@ func (c *controller) update(action string, f input) view {
 	if forward.State == "running" {
 		if c.forward.address != "" {
 			v.Forward += "   " + c.forward.address
+			v.Forward += " · " + interfaceLabel(c.runningInterface)
 		} else {
 			v.Forward += "   ·   外部启动"
 		}
@@ -462,17 +750,34 @@ func (c *controller) update(action string, f input) view {
 			}
 		}
 	}
+	if pair := c.runningPair.ExitSelection(); pair != nil {
+		v.PairStatus, v.Carrier = pairDisplay(pair)
+	}
 	if forward.Sent != nil && forward.Received != nil && v.Mode != "exit" && c.forward.address != "" {
-		now := counters{time.Now(), *forward.Sent, *forward.Received, c.forward.address}
-		old := c.previous
-		if age := now.at.Sub(old.at).Seconds(); age > 0.1 && age < 15 && old.instance == now.instance && now.sent >= old.sent && now.received >= old.received {
-			v.UpRate = float64(now.sent-old.sent) / age
-			v.DownRate = float64(now.received-old.received) / age
-			v.Upload, v.Download = rate(v.UpRate), rate(v.DownRate)
-		}
-		c.previous = now
+		c.updateRates(&v, *forward.Sent, *forward.Received)
 	} else {
 		c.previous = counters{}
 	}
 	return v
+}
+func (c *controller) updateRates(v *view, sent, received uint64) {
+	now := counters{time.Now(), sent, received, c.forward.address}
+	old := c.previous
+	if age := now.at.Sub(old.at).Seconds(); age > 0.1 && age < 15 && old.instance == now.instance && now.sent >= old.sent && now.received >= old.received {
+		v.UpRate = float64(now.sent-old.sent) / age
+		v.DownRate = float64(now.received-old.received) / age
+		v.Upload, v.Download = rate(v.UpRate), rate(v.DownRate)
+	}
+	c.previous = now
+}
+
+func pairDisplay(s *app.ExitSelection) (string, string) {
+	state := map[string]string{"checking": "检查中", "primary": "主出口", "waiting": "等待切换", "backup": "备用出口", "recovering": "等待回切", "blocked": "已阻断"}[s.State]
+	reason := strings.TrimPrefix(s.Reason, "BACKUP_")
+	hint := map[string]string{"POLICY_DENIED": "策略拒绝", "GRANT_REQUIRED": "需要授权", "EXIT_OFFLINE": "出口离线", "EXIT_HANDSHAKE_FAILED": "无法确认连接或证书", "IDENTITY_MISMATCH": "身份不符", "LOCAL_NODE_UNAVAILABLE": "本机节点不可用", "CONTROL_UNAVAILABLE": "控制连接异常", "INCOMPATIBLE": "请升级出口程序"}[reason]
+	if strings.HasPrefix(s.Reason, "BACKUP_") {
+		hint = "备用端" + hint
+	}
+	label := strings.TrimSpace(state + " " + s.Selected)
+	return fmt.Sprintf("新连接 · %s    已切换 %d 次\n%s", label, s.Switches, hint), label
 }

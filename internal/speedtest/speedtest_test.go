@@ -58,7 +58,8 @@ func TestDS01ToDS09RunModes(t *testing.T) {
 		t.Fatalf("expected GRANT_REQUIRED, got %v", err)
 	}
 
-	// Real loopback upload + download with tight override for fast deterministic test
+	// Pace the loopback fixture so a short sample cannot fit within one
+	// monotonic clock tick. Zero-duration samples remain invalid in Run.
 	rep, err := Run(context.Background(), RunOptions{
 		Source:         "C1",
 		Target:         "S1",
@@ -66,12 +67,13 @@ func TestDS01ToDS09RunModes(t *testing.T) {
 		Direction:      "both",
 		SampleOverride: 250 * time.Millisecond,
 		BytesOverride:  2 << 20,
+		LimitMbps:      512,
 	})
 	if err != nil || rep.Status != "completed" || len(rep.Segments) != 2 {
 		t.Fatalf("speedtest failed: %+v err=%v", rep, err)
 	}
 	for _, seg := range rep.Segments {
-		if seg.VerifiedBytes == 0 || seg.DatagramLossPct != nil || seg.Unavailable["datagram_loss_pct"] != "RELIABLE_STREAM_ONLY" {
+		if seg.DurationMS <= 0 || seg.GoodputMbps == nil || *seg.GoodputMbps <= 0 || seg.VerifiedBytes == 0 || seg.DatagramLossPct != nil || seg.Unavailable["datagram_loss_pct"] != "RELIABLE_STREAM_ONLY" {
 			t.Fatalf("invalid segment metrics: %+v", seg)
 		}
 	}

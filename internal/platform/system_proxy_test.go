@@ -79,3 +79,67 @@ func TestOtherOwner(t *testing.T) {
 		t.Fatal("overrode a new proxy")
 	}
 }
+
+func TestProxyAddressAndOwner(t *testing.T) {
+	for _, addr := range []string{"localhost:80", "127.0.0.1:0", "0.0.0.0:80", "[::1%a]:443", "[::ffff:127.0.0.1]:80"} {
+		s := &fakeStore{m: map[string]string{}}
+		if begin(s, addr) == nil || s.calls != 0 {
+			t.Fatal("unsafe system proxy address", addr)
+		}
+	}
+	s := &fakeStore{m: map[string]string{"ProxyOverride": "<local>"}}
+	if e := beginOwned(s, "127.0.0.1:2080", "new"); e != nil {
+		t.Fatal(e)
+	}
+	before := maps.Clone(s.m)
+	if !errors.Is(rollbackOwned(s, "old"), ErrProxyExternal) || !maps.Equal(before, s.m) {
+		t.Fatal("stale rollback")
+	}
+	s.m["AutoConfigURL"] = "http://pac.invalid"
+	if rollbackOwned(s, "new") != nil || s.m["AutoConfigURL"] == "" || s.m["ProxyOverride"] != "<local>" {
+		t.Fatal("overwrote external settings")
+	}
+}
+
+type editingStore struct {
+	*fakeStore
+	after string
+}
+
+func (s editingStore) set(k string, v *string) error {
+	err := s.fakeStore.set(k, v)
+	if k == s.after && v != nil {
+		s.m["ProxyServer"] = "later.invalid:1234"
+		s.m["ProxyEnable"] = "1"
+	}
+	return err
+}
+func TestConcurrentWindowsEdits(t *testing.T) {
+	for _, key := range []string{journal, "ProxyServer"} {
+		s := editingStore{&fakeStore{m: map[string]string{}}, key}
+		if e := beginOwned(s, "127.0.0.1:2080", "ours"); !errors.Is(e, ErrProxyExternal) {
+			t.Fatal("unnoticed change", key, e)
+		}
+		if !maps.Equal(s.m, map[string]string{"ProxyServer": "later.invalid:1234", "ProxyEnable": "1"}) {
+			t.Fatal("changed new owner or stale journal", s.m)
+		}
+	}
+}
+
+func (s *fakeStore) confirm(address string) error {
+	if s.m["ProxyEnable"] != "1" || s.m["ProxyServer"] != address {
+		return ErrProxyUnconfirmed
+	}
+	return nil
+}
+
+type ignoredProxy struct{ *fakeStore }
+
+func (ignoredProxy) confirm(string) error { return ErrProxyUnconfirmed }
+func TestUnconfirmedProxyRestoresSettings(t *testing.T) {
+	before := map[string]string{"ProxyServer": "old.invalid:8080", "ProxyEnable": "0", "ProxyOverride": "<local>"}
+	s := ignoredProxy{&fakeStore{m: maps.Clone(before)}}
+	if err := beginOwned(s, "127.0.0.1:2080", "one"); !errors.Is(err, ErrProxyUnconfirmed) || !maps.Equal(s.m, before) {
+		t.Fatalf("silent activation failure %v %+v", err, s.m)
+	}
+}

@@ -91,6 +91,10 @@ func c17CreateClient(home string, csr []byte) ([]byte, error) {
 }
 
 func c17Issuer() (func(string, string, int64, any) (c17Bundle, error), error) {
+	return c17IssuerDuration(2 * time.Hour)
+}
+
+func c17IssuerDuration(lifetime time.Duration) (func(string, string, int64, any) (c17Bundle, error), error) {
 	issuer, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, err
@@ -98,7 +102,7 @@ func c17Issuer() (func(string, string, int64, any) (c17Bundle, error), error) {
 	network := nrp.ID()
 	now := time.Now()
 	ca := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Norain Lab " + network},
-		NotBefore: now.Add(-5 * time.Minute), NotAfter: now.Add(2 * time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+		NotBefore: now.Add(-5 * time.Minute), NotAfter: now.Add(lifetime), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
 	root, err := x509.CreateCertificate(rand.Reader, ca, ca, &issuer.PublicKey, issuer)
 	if err != nil {
 		return nil, err

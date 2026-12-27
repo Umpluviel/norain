@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux || windows
 
 package app
 
@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -63,6 +64,9 @@ func TestProcessGuard(t *testing.T) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "-test.run=^TestProcessGuard$", "-test.count=1")
 	cmd.Env = []string{"NORAIN_GUARD_FIXTURE=" + l.Addr().String(), "GOMAXPROCS=1"}
+	if runtime.GOOS == "windows" {
+		cmd.Env = append(cmd.Env, "SystemRoot="+os.Getenv("SystemRoot"))
+	}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -86,14 +90,14 @@ func TestProcessGuard(t *testing.T) {
 		if os.Getenv("NORAIN_DISPOSABLE") == "1" {
 			t.Skip("INET_DIAG not available in diskless guest; dedicated module-enabled guest must pass")
 		}
-		t.Fatal("expected local child to own TCP socket, requires Linux INET_DIAG and same-user procfs")
+		t.Fatal("expected local child to own TCP socket, requires a same-user TCP owner lookup")
 	}
 	v["policy.application"] = "unmatched"
 	other, err := loadProcessGuard(v)
 	if err == nil && other != nil && other(c) {
 		t.Fatal("wrong executable accepted")
 	}
-	if linuxProcessOwner(c, os.Getpid(), filepath.Base(path)) {
+	if verifyProcess(c, os.Getpid(), filepath.Base(path)) {
 		t.Fatal("accepted server pid")
 	}
 	root := filepath.Join(t.TempDir(), "lab")

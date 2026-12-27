@@ -1,14 +1,16 @@
 package platform
 
 import (
+	"bytes"
 	"errors"
+	"slices"
 	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-type registry struct{ key, lock windows.Handle }
+type registry struct{ key, lock, userLock windows.Handle }
 
 func openProxy() (*registry, error) {
 	name, _ := windows.UTF16PtrFromString(`Local\NorainForwardProxyOwner`)
@@ -17,17 +19,38 @@ func openProxy() (*registry, error) {
 		if h != 0 {
 			windows.CloseHandle(h)
 		}
-		return nil, errors.New("proxy session active or inaccessible")
+		return nil, ErrProxyBusy
 	}
-	r := &registry{lock: h}
+	// Retain the old session lock for older clients, and serialize the
+	// same HKCU across Windows sessions using the user's SID.
+	user, e := windows.GetCurrentProcessToken().GetTokenUser()
+	if e != nil {
+		windows.CloseHandle(h)
+		return nil, e
+	}
+	global, _ := windows.UTF16PtrFromString("Global\\NorainForwardProxyOwner-" + user.User.Sid.String())
+	g, e := windows.CreateMutex(nil, false, global)
+	if e != nil {
+		windows.CloseHandle(h)
+		if g != 0 {
+			windows.CloseHandle(g)
+		}
+		return nil, ErrProxyBusy
+	}
+	r := &registry{lock: h, userLock: g}
 	sub, _ := windows.UTF16PtrFromString(`Software\Microsoft\Windows\CurrentVersion\Internet Settings`)
 	if e = windows.RegOpenKeyEx(windows.HKEY_CURRENT_USER, sub, 0, windows.KEY_QUERY_VALUE|windows.KEY_SET_VALUE, &r.key); e != nil {
 		windows.CloseHandle(h)
+		windows.CloseHandle(g)
 		return nil, e
 	}
 	return r, nil
 }
-func (r *registry) close() { windows.RegCloseKey(r.key); windows.CloseHandle(r.lock) }
+func (r *registry) close() {
+	windows.RegCloseKey(r.key)
+	windows.CloseHandle(r.userLock)
+	windows.CloseHandle(r.lock)
+}
 func (r *registry) get(key string) (*string, error) {
 	name, _ := windows.UTF16PtrFromString(key)
 	var kind uint32
@@ -51,6 +74,10 @@ func (r *registry) get(key string) (*string, error) {
 			return nil, errors.New("unexpected proxy string")
 		}
 		value = windows.UTF16ToString(b[:size/2])
+		raw, err := windows.UTF16FromString(value)
+		if err != nil || !slices.Equal(raw, b[:size/2]) {
+			return nil, errors.New("unexpected proxy string encoding")
+		}
 	}
 	return &value, nil
 }
@@ -98,16 +125,43 @@ func RecoverProxy() error {
 		return e
 	}
 	defer r.close()
-	return rollback(r)
+	return recoveryError(rollback(r))
 }
-func EnableProxy(address string) (func() error, error) {
-	r, e := openProxy()
-	if e != nil {
-		return nil, e
+
+// Reading our own registry write is insufficient. Check what a fresh WinINet
+// session actually selected, without sending any request or changing WinHTTP.
+func (r *registry) confirm(address string) error {
+	if !winInetUsesProxy(0, nil, address) {
+		return ErrProxyUnconfirmed
 	}
-	if e = begin(r, address); e != nil {
-		r.close()
-		return nil, e
+	return nil
+}
+
+func winInetUsesProxy(mode uintptr, explicit *uint16, address string) bool {
+	api := windows.NewLazySystemDLL("wininet.dll")
+	open, query, closeHandle := api.NewProc("InternetOpenW"), api.NewProc("InternetQueryOptionA"), api.NewProc("InternetCloseHandle")
+	if open.Find() != nil || query.Find() != nil || closeHandle.Find() != nil {
+		return false
 	}
-	return func() error { defer r.close(); return rollback(r) }, nil
+	agent, _ := windows.UTF16PtrFromString("Norain")
+	session, _, _ := open.Call(uintptr(unsafe.Pointer(agent)), mode, uintptr(unsafe.Pointer(explicit)), 0, 0)
+	if session == 0 {
+		return false
+	}
+	defer closeHandle.Call(session)
+	// INTERNET_PROXY_INFO contains two pointers into the output buffer.
+	// Compare the ASCII IP:port only, without logging any user proxy settings.
+	buf := new([8192]uintptr)
+	base := uintptr(unsafe.Pointer(&buf[0]))
+	size := uint32(unsafe.Sizeof(*buf))
+	ok, _, _ := query.Call(session, 38, uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)))
+	if ok == 0 || uintptr(size) < 3*unsafe.Sizeof(buf[0]) || uintptr(size) > unsafe.Sizeof(*buf) || uint32(buf[0]) != 3 || buf[1] < base {
+		return false
+	}
+	offset := buf[1] - base
+	if offset >= uintptr(size) {
+		return false
+	}
+	b := unsafe.Slice((*byte)(unsafe.Pointer(&buf[0])), int(size))[offset:]
+	return bytes.HasPrefix(b, []byte(address+"\x00"))
 }

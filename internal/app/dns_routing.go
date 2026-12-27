@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"net"
+	"net/netip"
 	"os"
 	"strings"
 	"time"
@@ -18,19 +19,24 @@ import (
 )
 
 func loadDNSRouting(v config.Values) (*routing.Policy, routing.Lookup, error) {
-	p, err := routing.Compile(v["policy.routes"].([]string), v["policy.datasets"].([]string), v["policy.application"].(string))
+	p, err := v.RoutePolicy(v["policy.application"].(string))
 	if err != nil {
 		return nil, nil, err
 	}
+	lookup, err := loadRoutingLookup(v)
+	return &p, lookup, err
+}
+
+func loadRoutingLookup(v config.Values) (routing.Lookup, error) {
 	lines := v["policy.dns"].([]string)
 	if len(lines) == 0 {
-		return &p, net.DefaultResolver.LookupNetIP, nil
+		return net.DefaultResolver.LookupNetIP, nil
 	}
 	r, err := dnsroute.Parse(lines)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	return &p, r.LookupNetIP, nil
+	return r.LookupNetIP, nil
 }
 
 func dnsCommand(ctx context.Context, args []string) (Result, error) {
@@ -56,20 +62,12 @@ func dnsCommand(ctx context.Context, args []string) (Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	p, lookup, err := loadDNSRouting(v)
-	if err != nil {
-		return nil, err
-	}
 	switch args[0] {
 	case "decide":
-		if len(keys) != 2 || keys["--target"] == "" {
+		if len(keys) != 2 && !(len(keys) == 3 && keys["--application"] != "") || keys["--target"] == "" {
 			return nil, invalid
 		}
-		d, err := p.Decide(keys["--target"])
-		if err != nil {
-			return nil, err
-		}
-		return Result{"decision": d}, nil
+		return ExplainRouting(v, keys["--target"], keys["--application"])
 	case "lookup":
 		network := keys["--network"]
 		if network == "" {
@@ -82,6 +80,10 @@ func dnsCommand(ctx context.Context, args []string) (Result, error) {
 		// Diagnostics require an explicit upstream and never fall back to host DNS.
 		if len(v["policy.dns"].([]string)) == 0 {
 			return nil, errors.New("DNS_NO_MATCH")
+		}
+		lookup, err := loadRoutingLookup(v)
+		if err != nil {
+			return nil, err
 		}
 		ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		defer cancel()
@@ -155,8 +157,12 @@ func dnsCommand(ctx context.Context, args []string) (Result, error) {
 				return nil, invalid
 			}
 		}
-		fields := []string{"policy.routes", "policy.application", "policy.datasets", "policy.dns"}
+		fields := []string{"policy.routes", "policy.application", "policy.datasets", "policy.dns", "policy.preset", "policy.exit"}
 		prior := config.Defaults()
+		// These fields validate app-specific backup rules but are never imported
+		// from a candidate or rolled back onto a new process identity.
+		prior["policy.application_pid"] = v["policy.application_pid"]
+		prior["policy.processes"] = v["policy.processes"]
 		for _, key := range fields {
 			prior[key] = v[key]
 			v[key] = candidate[key]
@@ -179,4 +185,48 @@ func dnsCommand(ctx context.Context, args []string) (Result, error) {
 		return Result{"applied": args[0], "reload": "next invocation"}, nil
 	}
 	return nil, invalid
+}
+
+// ExplainRouting reports the configured decision without querying DNS or
+// claiming that an exit has been reached. App is a diagnostic selector only.
+func ExplainRouting(v config.Values, target, app string) (Result, error) {
+	processes, err := v.Processes()
+	if err != nil {
+		return nil, err
+	}
+	if len(processes) > 0 {
+		found := false
+		for _, p := range processes {
+			if p.Label == app {
+				found = true
+			}
+		}
+		if !found {
+			return nil, errors.New("APPLICATION_REQUIRED")
+		}
+	} else {
+		configured := v["policy.application"].(string)
+		if app != "" && app != configured {
+			return nil, errors.New("INVALID_ARGUMENT")
+		}
+		app = configured
+	}
+	p, err := v.RoutePolicy(app)
+	if err != nil {
+		return nil, err
+	}
+	d, m, err := p.Explain(target)
+	dns := "none"
+	if err == nil {
+		if _, e := netip.ParseAddrPort(d.Target); e != nil {
+			dns = "exit"
+			if d.Action == "direct" {
+				dns = "client-system"
+				if len(v["policy.dns"].([]string)) > 0 {
+					dns = "client-configured"
+				}
+			}
+		}
+	}
+	return Result{"decision": d, "match": m, "action": d.Action, "exit": d.Exit, "dns_source": dns, "actual_exit": "unknown", "network_io": false, "applied": false}, err
 }

@@ -22,3 +22,7 @@ func replaceQueueFile(tmp, dst string) error {
 		time.Sleep(delay)
 	}
 }
+
+func IsDiskFull(err error) bool {
+	return errors.Is(err, windows.ERROR_DISK_FULL) || errors.Is(err, windows.ERROR_HANDLE_DISK_FULL)
+}

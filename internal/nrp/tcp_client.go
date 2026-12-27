@@ -18,7 +18,8 @@ func LockForward(home string) (*os.File, error) {
 	return lockNode(filepath.Join(home, "forward.lock"))
 }
 
-// ResolveTCPExit accepts only a locator registered by this running client.
+// ResolveTCPExit accepts a registered locator or an explicitly configured
+// static peer. Static peers do not require an inbound registration callback.
 // Each actual dial independently checks the remote certificate and role.
 func ResolveTCPExit(n *Node, device string) (Address, error) {
 	if n == nil || !n.IsClient() || !ValidDeviceID(device) || device == n.Device {
@@ -47,13 +48,21 @@ func exitAddress(device string, result Object, err error) (Address, error) {
 // DialTCP opens a dedicated authenticated stream. ctx bounds setup only.
 // On success the caller owns the stream and must close it.
 func DialTCP(ctx context.Context, n *Node, exit Address, target string) (net.Conn, error) {
-	return dialExit(ctx, n, exit, target, "tcp", dialTLSStream)
+	return dialExit(ctx, n, exit, target, "tcp", n.dialTLSStream)
 }
 
 type dialExitStream func(context.Context, string, *tls.Config) (net.Conn, tls.ConnectionState, error)
 
-func dialTLSStream(ctx context.Context, addr string, cfg *tls.Config) (net.Conn, tls.ConnectionState, error) {
-	d := tls.Dialer{Config: cfg}
+func (n *Node) dialTLSStream(ctx context.Context, addr string, cfg *tls.Config) (net.Conn, tls.ConnectionState, error) {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, tls.ConnectionState{}, err
+	}
+	dialer, err := n.tcpDialer(host, 0)
+	if err != nil {
+		return nil, tls.ConnectionState{}, err
+	}
+	d := tls.Dialer{Config: cfg, NetDialer: dialer}
 	c, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, tls.ConnectionState{}, err
@@ -87,7 +96,10 @@ func dialExit(ctx context.Context, n *Node, exit Address, target, transport stri
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	cfg := n.Config.Clone()
+	cfg, err := n.currentTLSConfig()
+	if err != nil {
+		return nil, err
+	}
 	cfg.ServerName = exit.Device
 	c, state, err := dial(ctx, net.JoinHostPort(exit.Host, strconv.Itoa(exit.Port)), cfg)
 	if err != nil {

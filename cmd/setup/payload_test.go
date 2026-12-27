@@ -80,6 +80,9 @@ func TestPayloadArchive(t *testing.T) {
 				{name: "licenses/x-net.txt", data: "net"},
 				{name: "licenses/vendor-notices.txt", data: "third-party notices"},
 			}
+			if platform == "windows" {
+				entries = append(entries, payloadTestEntry{name: prefix + "norain-desktop.exe", data: "desktop"})
+			}
 			want := make(map[string][]byte)
 			for _, e := range entries {
 				want[strings.TrimPrefix(e.name, prefix)] = []byte(e.data)

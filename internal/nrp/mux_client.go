@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/quic-go/quic-go"
 	"norain.local/norain/internal/routing"
 )
 
@@ -24,9 +25,27 @@ type ExitClient struct {
 	addr         Address
 	mux          *muxSession
 	closed       bool
+	ipOnly       bool
 }
 
 func NewExitClient(n *Node, device, transport string) (*ExitClient, error) {
+	return newExitClient(n, device, transport, false)
+}
+
+// NewIPExitClient owns a copy of the node with an invocation-scoped interface
+// binding. It exposes only the granted QUIC IP channel, for dedicated TUNs.
+func NewIPExitClient(n *Node, device, iface string) (*ExitClient, error) {
+	if n == nil {
+		return nil, errors.New("INVALID_ARGUMENT")
+	}
+	copy := *n
+	if err := copy.BindOutboundInterface(iface); err != nil {
+		return nil, err
+	}
+	return newExitClient(&copy, device, "quic", true)
+}
+
+func newExitClient(n *Node, device, transport string, ipOnly bool) (*ExitClient, error) {
 	if n == nil || n.Config == nil || !n.IsClient() || device == n.Device || !ValidDeviceID(device) {
 		return nil, errors.New("INVALID_ARGUMENT")
 	}
@@ -37,8 +56,11 @@ func NewExitClient(n *Node, device, transport string) (*ExitClient, error) {
 	default:
 		return nil, errors.New("INVALID_ARGUMENT")
 	}
+	if n.outboundInterface != "" && transport != "tcp" && !ipOnly {
+		return nil, errors.New("BOUND_INTERFACE_REQUIRES_TCP")
+	}
 	life, stop := context.WithCancel(context.Background())
-	return &ExitClient{n: n, device: device, mode: transport, gate: make(chan struct{}, 1), life: life, stop: stop}, nil
+	return &ExitClient{n: n, device: device, mode: transport, ipOnly: ipOnly, gate: make(chan struct{}, 1), life: life, stop: stop}, nil
 }
 func (x *ExitClient) Close() error {
 	x.stop()
@@ -68,15 +90,36 @@ func (x *ExitClient) metadata(ctx context.Context, a Address, req Object) (Objec
 	defer cancel()
 	stop := context.AfterFunc(x.life, cancel)
 	defer stop()
-	cfg := x.n.Config.Clone()
+	cfg, err := x.n.currentTLSConfig()
+	if err != nil {
+		return nil, err
+	}
 	cfg.ServerName = a.Device
 	if a.Host == "" {
 		a.Host = Host
 	}
-	c, state, err := dialTLSStream(ctx, net.JoinHostPort(a.Host, strconv.Itoa(a.Port)), cfg)
+	probe := req["action"] == "tcp_exit_check"
+	timeout := 5 * time.Second
+	if probe {
+		// A TCP refusal or connect timeout can establish an outage.
+		// A TLS timeout or any post-connect failure cannot.
+		timeout = 2 * time.Second
+	}
+	dialer, err := x.n.tcpDialer(a.Host, timeout)
+	if err != nil {
+		return nil, err
+	}
+	d := tls.Dialer{Config: cfg, NetDialer: dialer}
+	c, err := d.DialContext(ctx, "tcp", net.JoinHostPort(a.Host, strconv.Itoa(a.Port)))
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if probe {
+			if offlineDial(err) {
+				return nil, ErrExitOffline
+			}
+			return nil, errors.New("EXIT_HANDSHAKE_FAILED")
 		}
 		var certErr *tls.CertificateVerificationError
 		if errors.As(err, &certErr) {
@@ -85,6 +128,7 @@ func (x *ExitClient) metadata(ctx context.Context, a Address, req Object) (Objec
 		return nil, errors.New("TARGET_UNAVAILABLE")
 	}
 	defer c.Close()
+	state := c.(*tls.Conn).ConnectionState()
 	if len(state.PeerCertificates) == 0 {
 		return nil, errors.New("IDENTITY_MISMATCH")
 	}
@@ -100,6 +144,42 @@ func (x *ExitClient) metadata(ctx context.Context, a Address, req Object) (Objec
 		return nil, ctx.Err()
 	}
 	return r, err
+}
+
+// Only a failed TCP connect to a registered peer counts as offline.
+// DNS, TLS, policy and local control failures are deliberately distinct.
+var ErrExitOffline = errors.New("EXIT_OFFLINE")
+
+func offlineDial(err error) bool {
+	var op *net.OpError
+	var dns *net.DNSError
+	return errors.As(err, &op) && op.Op == "dial" && !errors.As(err, &dns) &&
+		(op.Timeout() || isPeerUnreachable(err))
+}
+
+// CheckTCPExit checks the authenticated control plane without resolving or
+// dialing a business target. Each real stream still needs its own grant check.
+func (x *ExitClient) CheckTCPExit(ctx context.Context) error {
+	a, err := x.lookup(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		switch err.Error() {
+		case "POLICY_DENIED", "IDENTITY_MISMATCH":
+			return err
+		default:
+			return errors.New("LOCAL_NODE_UNAVAILABLE")
+		}
+	}
+	r, err := x.metadata(ctx, a, Object{"action": "tcp_exit_check"})
+	if err != nil {
+		return err
+	}
+	if r["authorized"] != true {
+		return errors.New("INCOMPATIBLE")
+	}
+	return nil
 }
 
 func (x *ExitClient) Capabilities(ctx context.Context) (ExitCapabilities, error) {
@@ -193,16 +273,32 @@ func (x *ExitClient) session(ctx context.Context, packets bool) (Address, *muxSe
 var errQUICUnavailable = errors.New("TARGET_UNAVAILABLE")
 
 func (x *ExitClient) openMux(ctx context.Context, a Address) (*muxSession, error) {
-	cfg := x.n.Config.Clone()
-	cfg.ServerName = a.Device
-	cfg.NextProtos = []string{muxALPN}
+	return x.openMuxConfigured(ctx, a, x.muxConfig())
+}
+
+func (x *ExitClient) muxConfig() *quic.Config {
 	config := quicExitConfig()
 	config.MaxIncomingStreams = -1
 	config.EnableDatagrams = true
 	config.HandshakeIdleTimeout = 2 * time.Second
 	config.MaxIdleTimeout = 30 * time.Second
+	if x.ipOnly {
+		// A virtual LAN can legitimately be quiet while applications are idle.
+		// Keep the authenticated transport alive without extending its grant.
+		config.KeepAlivePeriod = 10 * time.Second
+	}
+	return config
+}
+
+func (x *ExitClient) openMuxConfigured(ctx context.Context, a Address, config *quic.Config) (*muxSession, error) {
+	cfg, err := x.n.currentTLSConfig()
+	if err != nil {
+		return nil, err
+	}
+	cfg.ServerName = a.Device
+	cfg.NextProtos = []string{muxALPN}
 	addr := net.JoinHostPort(a.Host, strconv.Itoa(a.Port))
-	q, err := dialQUICConn(ctx, addr, cfg, config)
+	q, err := x.n.dialMuxQUIC(ctx, addr, cfg, config)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -267,6 +363,9 @@ type directExit struct{ *tls.Conn }
 func (c *directExit) Transport() string { return "tcp" }
 
 func (x *ExitClient) DialTCP(ctx context.Context, target string) (net.Conn, error) {
+	if x.ipOnly {
+		return nil, errors.New("POLICY_DENIED")
+	}
 	a, m, err := x.session(ctx, false)
 	if err != nil {
 		return nil, err
@@ -293,6 +392,9 @@ func (x *ExitClient) DialTCP(ctx context.Context, target string) (net.Conn, erro
 }
 
 func (x *ExitClient) DialUDP(ctx context.Context, target string) (net.Conn, error) {
+	if x.ipOnly {
+		return nil, errors.New("POLICY_DENIED")
+	}
 	name, err := routing.Normalize(target)
 	if err != nil {
 		return nil, errors.New("INVALID_ARGUMENT")

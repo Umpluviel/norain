@@ -34,9 +34,10 @@ const Host = "127.0.0.1"
 var Roles = []string{"S1", "S2", "C1", "C2", "C3"}
 
 type Identity struct {
-	Network string `json:"network"`
-	Device  string `json:"device"`
-	Role    string `json:"role,omitempty"`
+	Coordinator string `json:"coordinator,omitempty"`
+	Network     string `json:"network"`
+	Device      string `json:"device"`
+	Role        string `json:"role,omitempty"`
 }
 type Object = map[string]any
 
@@ -224,6 +225,8 @@ func ReadOwnerToken(home string) (string, error) {
 }
 
 type Node struct {
+	certificateRefresh bool
+	outboundInterface  string
 	Identity
 	Home        string
 	Config      *tls.Config
@@ -324,6 +327,18 @@ func Load(home string) (*Node, error) {
 	}
 	n.Fingerprint = fmt.Sprintf("%x", sha256.Sum256(leaf.Raw))
 	n.Config = &tls.Config{Certificates: []tls.Certificate{k}, RootCAs: pool, ClientCAs: pool, MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert, SessionTicketsDisabled: true}
+	if err = n.configureMembership(); err != nil {
+		return nil, err
+	}
+	if _, e := os.Stat(filepath.Join(home, "certificate-refresh.json")); e == nil {
+		n.certificateRefresh = true
+		if _, e = n.currentTLSConfig(); e != nil {
+			return nil, e
+		}
+		n.Config.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) { return n.currentTLSConfig() }
+	} else if !os.IsNotExist(e) {
+		return nil, e
+	}
 	return n, nil
 }
 func Write(w io.Writer, b []byte, max int) error {
@@ -422,9 +437,16 @@ func (n *Node) DialHost(name, host string, port int) (*tls.Conn, error) {
 	if host == "" {
 		host = Host
 	}
-	cfg := n.Config.Clone()
+	cfg, err := n.currentTLSConfig()
+	if err != nil {
+		return nil, err
+	}
 	cfg.ServerName = name
-	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", net.JoinHostPort(host, fmt.Sprintf("%d", port)), cfg)
+	dialer, err := n.tcpDialer(host, 5*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := tls.DialWithDialer(dialer, "tcp", net.JoinHostPort(host, fmt.Sprintf("%d", port)), cfg)
 	if err != nil {
 		return nil, err
 	}

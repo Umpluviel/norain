@@ -40,6 +40,9 @@ func readPayloadArchive(platform string, archive []byte, want string) (map[strin
 	}
 
 	entries := make(map[string]string)
+	if platform == "windows" {
+		entries["dist/windows-amd64/norain-desktop.exe"] = "norain-desktop.exe"
+	}
 	for _, name := range []string{"norain", "norain-server", "norains"} {
 		entries["dist/"+platform+"-amd64/"+name+suffix] = name + suffix
 	}

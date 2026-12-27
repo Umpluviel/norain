@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"norain.local/norain/internal/routing"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -15,12 +16,24 @@ import (
 // A reconnect means the first successful new tunnel after a dial failure.
 // No request bytes are replayed.
 type ForwardStats struct {
+	route                      atomic.Pointer[ForwardRouteSnapshot]
 	exits                      atomic.Pointer[map[string]*forwardPath]
 	udp                        forwardUDPStats
 	fallbacks                  atomic.Uint64
 	accepted, denied, failures atomic.Uint64
 	direct, nrp, upstream      forwardPath
 	lastError                  atomic.Pointer[string]
+}
+
+// This is a last-observed connection outcome, not an aggregate or a promise
+// about future connections. Destinations, PIDs and DNS addresses are omitted.
+type ForwardRouteSnapshot struct {
+	routing.Match
+	Action        string `json:"action"`
+	RequestedExit string `json:"requested_exit,omitempty"`
+	ActualExit    string `json:"actual_exit,omitempty"`
+	DNS           string `json:"dns_source"`
+	State         string `json:"state"`
 }
 
 type forwardPath struct {
@@ -43,6 +56,7 @@ type ForwardPathSnapshot struct {
 }
 
 type ForwardSnapshot struct {
+	Routing   *ForwardRouteSnapshot          `json:"routing,omitempty"`
 	Exits     map[string]ForwardPathSnapshot `json:"exits,omitempty"`
 	UDP       UDPStats                       `json:"udp"`
 	Fallbacks uint64                         `json:"fallbacks"`
@@ -73,6 +87,10 @@ func (s *ForwardStats) Snapshot() ForwardSnapshot {
 		Accepted: s.accepted.Load(), Denied: s.denied.Load(), Errors: s.failures.Load(),
 		Paths: map[string]ForwardPathSnapshot{"direct": s.direct.snapshot(), "nrp": s.nrp.snapshot(), "upstream": s.upstream.snapshot()},
 	}
+	if r := s.route.Load(); r != nil {
+		copy := *r
+		out.Routing = &copy
+	}
 	if exits := s.exits.Load(); exits != nil {
 		out.Exits = map[string]ForwardPathSnapshot{}
 		var total ForwardPathSnapshot
@@ -84,6 +102,17 @@ func (s *ForwardStats) Snapshot() ForwardSnapshot {
 			total.BytesSent += path.BytesSent
 			total.BytesReceived += path.BytesReceived
 			total.Reconnects += path.Reconnects
+		}
+		// Report the common transport only when it is unambiguous.
+		for _, path := range out.Exits {
+			if path.Connected == 0 {
+				continue
+			}
+			if total.Transport != "" && total.Transport != path.Transport {
+				total.Transport = ""
+				break
+			}
+			total.Transport = path.Transport
 		}
 		out.Paths["nrp"] = total
 	}

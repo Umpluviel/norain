@@ -123,11 +123,17 @@ func localRules(ctx context.Context, o ForwardOptions, protocol string) (func(st
 		if protocol == "direct" {
 			return true
 		}
-		if !o.SteamDirect && !o.ServerDirect {
+		if !o.SteamDirect && !o.ServerDirect && o.NativeRules == nil {
 			return false
 		}
 		host, _, _ := net.SplitHostPort(target)
-		return hosts[host] || o.SteamDirect && routing.SteamAction(host) == "direct"
+		if hosts[host] {
+			return true
+		}
+		if o.NativeRules != nil {
+			return o.NativeRules.Action(host) == "direct"
+		}
+		return o.SteamDirect && routing.SteamAction(host) == "direct"
 	}, nil
 }
 

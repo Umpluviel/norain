@@ -25,13 +25,18 @@ type Decision struct {
 type rule struct {
 	set                  *dataset
 	suffix, app          string
+	line                 int
 	priority             uint16
 	action, exit, domain string
 	prefix               netip.Prefix
 	port                 uint16
 }
 
-type Policy struct{ rules []rule }
+type Policy struct {
+	rules                      []rule
+	preset, defaultExit, app   string
+	domesticNames, domesticIPs *dataset
+}
 
 var (
 	ErrBlocked = errors.New("ROUTE_BLOCKED")
@@ -163,6 +168,8 @@ func Compile(lines, datasets []string, app string) (Policy, error) {
 	if err != nil {
 		return p, err
 	}
+	p.domesticNames, p.domesticIPs = sets["geosite:cn"], sets["geoip:cn"]
+	p.app = app
 	if len(lines) > 256 {
 		return p, errors.New("TOO_MANY_ROUTES")
 	}
@@ -175,6 +182,7 @@ func Compile(lines, datasets []string, app string) (Policy, error) {
 			return Policy{}, ErrTarget
 		}
 		if r.app == "" || r.app == app {
+			r.line = i + 1
 			p.rules = append(p.rules, r)
 		}
 	}
@@ -192,10 +200,18 @@ func Compile(lines, datasets []string, app string) (Policy, error) {
 
 // Decide performs no DNS lookup. A zero-value Policy denies every target.
 func (p Policy) Decide(target string) (Decision, error) {
+	d, _, err := p.Explain(target)
+	return d, err
+}
+
+// Explain is a pre-DNS policy decision. An exit must independently
+// authorize the destination and resolve it at the selected node.
+func (p Policy) Explain(target string) (Decision, Match, error) {
 	name, err := Normalize(target)
+	m := Match{Application: p.app, Source: "default-deny"}
 	d := Decision{Action: "block", Target: name}
 	if err != nil {
-		return d, err
+		return d, m, err
 	}
 	host, service, _ := net.SplitHostPort(name)
 	port, _ := number(service)
@@ -204,29 +220,65 @@ func (p Policy) Decide(target string) (Decision, error) {
 		if r.port != port || !r.matches(host, ip) {
 			continue
 		}
+		m.Source = "rule"
+		m.Rule = r.line
 		if r.action == "block" {
-			break
+			return d, m, ErrBlocked
 		}
 		d.Action, d.Exit = r.action, r.exit
-		return d, nil
+		return d, m, nil
 	}
-	return d, ErrBlocked
+	if p.preset == "" {
+		return d, m, ErrBlocked
+	}
+	d.Action, m.Source = p.presetAction(host, ip)
+	if d.Action == "proxy" {
+		d.Exit = p.defaultExit
+	}
+	return d, m, nil
 }
 
 // Resolve must run on the selected node. The empty exit denotes a direct
 // route. Callers dial only the returned numeric addresses, never the name.
 func (p Policy) Resolve(ctx context.Context, target, exit string, lookup Lookup) ([]netip.AddrPort, error) {
+	return p.resolve(ctx, target, exit, lookup, false)
+}
+func (p Policy) resolve(ctx context.Context, target, exit string, lookup Lookup, public bool) ([]netip.AddrPort, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	d, err := p.Decide(target)
+	d, original, err := p.Explain(target)
 	if err != nil {
 		return nil, err
 	}
 	if d.Exit != exit {
 		return nil, ErrBlocked
 	}
+	return resolveTarget(ctx, d, lookup, func(ip netip.Addr) bool {
+		if public && !PublicIP(ip) {
+			return false
+		}
+		_, service, _ := net.SplitHostPort(d.Target)
+		route, match, e := p.Explain(net.JoinHostPort(ip.String(), service))
+		if e != nil {
+			return false
+		}
+		// A preset direct domain may resolve outside the domestic dataset.
+		// Explicit address rules and the caller's target scope still apply.
+		if p.preset != "" && original.Rule == 0 && match.Rule == 0 && d.Action == "direct" {
+			return true
+		}
+		return route.Action == d.Action && route.Exit == exit
+	})
+}
+func resolveTarget(ctx context.Context, d Decision, lookup Lookup, accept func(netip.Addr) bool) ([]netip.AddrPort, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if ap, err := netip.ParseAddrPort(d.Target); err == nil {
+		if !accept(ap.Addr()) {
+			return nil, ErrBlocked
+		}
 		return []netip.AddrPort{ap}, nil
 	}
 	if lookup == nil {
@@ -253,8 +305,7 @@ func (p Policy) Resolve(ctx context.Context, target, exit string, lookup Lookup)
 			return nil, ErrBlocked
 		}
 		ap := netip.AddrPortFrom(ip, port)
-		route, e := p.Decide(ap.String())
-		if e != nil || route.Action != d.Action || route.Exit != exit {
+		if !accept(ip) {
 			return nil, ErrBlocked
 		}
 		if !seen[ip] {

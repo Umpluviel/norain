@@ -93,7 +93,7 @@ func (in installer) inspect(dir string) (state, error) {
 		if s.SetupVersion == version.Previous {
 			return s, fmt.Errorf("检测到 %s。请用 %s 原安装器维护或卸载旧版，再安装 %s。可另解压便携包试用，旧文件已保留", version.Previous, version.Previous, version.Current)
 		}
-		if s.SetupVersion != "" && s.SetupVersion != version.Current {
+		if s.SetupVersion != "" && s.SetupVersion != version.Current && upgradeFiles(s.SetupVersion) == nil {
 			return s, errors.New("安装记录无效或来自其他版本，请先检查清单")
 		}
 		for i, b := range s.Binaries {
@@ -290,26 +290,40 @@ func (in installer) apply(before state, want options, report progress) (err erro
 		report(30+40*i/len(keys), "正在处理 "+filepath.Base(k))
 		data := files[k]
 		path := filepath.Join(dir, k)
-		owned, needed := before.SetupVersion == version.Current, !removing
+		previousFiles := upgradeFiles(before.SetupVersion)
+		upgrading := previousFiles != nil
+		owned, needed := before.SetupVersion == version.Current || upgrading, !removing
 		mode := os.FileMode(0755)
 		if strings.HasPrefix(k, "licenses/") {
 			path = filepath.Join(licenseDir, filepath.Base(k))
 			mode = 0644
+		} else if k == "norain-desktop.exe" {
+			owned, needed = owned && slices.Contains(before.Binaries, "norain.exe"), slices.Contains(want.selected, "norain.exe")
 		} else if slices.Contains(components, k) {
 			owned, needed = slices.Contains(before.Binaries, k), slices.Contains(want.selected, k)
 		}
 		if !owned && !needed {
 			continue
 		}
-		found, e := readRegular(path, int64(len(data)))
+		limit := int64(len(data))
+		previous, known := previousFiles[k]
+		if upgrading && owned && known {
+			limit = max(limit, previous.size)
+		}
+		found, e := readRegular(path, limit)
 		if e == nil {
-			if !owned || !bytes.Equal(found, data) {
+			same := bytes.Equal(found, data)
+			if !owned || upgrading && (!known || !previous.matches(found)) || !upgrading && !same {
 				return fmt.Errorf("保留未登记或已修改的文件 %s", path)
 			}
-			if needed {
+			if needed && same {
 				continue
 			}
-			if err = tx.swap(path, data, nil, mode); err != nil {
+			var replacement []byte
+			if needed {
+				replacement = data
+			}
+			if err = tx.swap(path, found, replacement, mode); err != nil {
 				return err
 			}
 		} else if !os.IsNotExist(e) {

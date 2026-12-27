@@ -1,4 +1,19 @@
-# Norain｜跨平台网络工具
+# Norain 3.0 开发预览
+
+**私有组网、网络代理、文件互传**　当前源码版本为 `3.0.0-dev.8`。参阅[桌面与命令行使用指南](docs/sprint/three-goals.md)、[应用与 DNS 分流](docs/sprint/routing-apps.md)和[正式版验收目标](docs/norain3终极开发目标.md)。开发版保留已有线路，未验收的接管和实机稳定性项目不能按发布通过计算。
+
+Windows 桌面支持选择出站网卡、预览代理设置、查看已部署的虚拟组网连接、证书有效期及维护状态。源码不含个人设备身份、服务器配置或自动维护任务。使用 Go 1.27.5 在 Windows x64 上构建桌面程序并运行测试。
+
+```powershell
+go build -mod=vendor -trimpath -ldflags "-H=windowsgui" -o norain-desktop.exe ./cmd/norain-desktop
+go test -mod=vendor ./...
+```
+
+### 迁移 2.6 客户端
+
+运行 `norain config migrate --dry-run --json` 预览，确认后用 `norain config migrate --out ./norain3-proxy.toml --yes` 另存。新文件适用于 `proxy forward --profile`。密码、自定义证书和系统接管需要单独配置。参阅[迁移范围和使用示例](docs/sprint/three-goals.md)。
+
+## 历史候选版说明
 
 **RC3 原生代理试用版**　请先阅读[本地代理与自动切换说明](docs/sprint/rc3-proxy.md)。使用 `norain proxy forward --protocol direct --listen 127.0.0.1:12080` 可先在本机试用 HTTP 和 SOCKS5。远端代理可选 `hy2`、`trojan` 或 `auto`。以下 RC2 验收记录及虚拟机说明仅供历史参考，本轮实测范围以 RC3 说明为准。
 

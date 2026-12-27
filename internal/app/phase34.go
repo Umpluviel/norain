@@ -15,6 +15,7 @@ import (
 	"norain.local/norain/internal/control"
 	"norain.local/norain/internal/nrp"
 	"norain.local/norain/internal/remote"
+	"norain.local/norain/internal/routing"
 	"norain.local/norain/internal/speedtest"
 	"norain.local/norain/internal/token"
 	"norain.local/norain/internal/transfer"
@@ -66,6 +67,19 @@ func runRouteExplain(role, target string, opts map[string]string) (Result, error
 	v, err := config.Load(opts["--config"])
 	if err != nil {
 		return nil, err
+	}
+	if strings.Contains(target, ":") {
+		if _, e := routing.Normalize(target); e != nil {
+			return nil, e
+		}
+		out, e := ExplainRouting(v, target, opts["--application"])
+		if errors.Is(e, routing.ErrBlocked) {
+			e = nil
+		}
+		return out, e
+	}
+	if opts["--application"] != "" {
+		return nil, errors.New("INVALID_ARGUMENT")
 	}
 	blocked, _ := v["policy.blocked_devices"].([]string)
 	defAction, _ := v["policy.default"].(string)
