@@ -3,11 +3,13 @@
 package proxy
 
 import (
+	"cmp"
 	"context"
 	"crypto/subtle"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/netip"
 	"slices"
@@ -54,6 +56,11 @@ func Egress(iface string, excluded []netip.Addr) DialFunc {
 		if e != nil {
 			return nil, e
 		}
+		// Prefer AAAA and fall back to A: when the exit has no usable IPv6
+		// address or the IPv6 dial fails, IPv4 is tried next.
+		slices.SortStableFunc(ips, func(a, b netip.Addr) int {
+			return cmp.Compare(v4Rank(a), v4Rank(b))
+		})
 		local, e := net.InterfaceAddrs()
 		if e != nil {
 			return nil, e
@@ -64,18 +71,31 @@ func Egress(iface string, excluded []netip.Addr) DialFunc {
 				denied = append(denied, p.Addr().Unmap())
 			}
 		}
-		var last error = errors.New("destination not permitted")
+		var device *net.Interface
+		if iface != "" {
+			device, e = net.InterfaceByName(iface)
+			if e != nil {
+				return nil, e
+			}
+		}
+		var candidates []netip.Addr
 		for _, ip := range ips {
 			ip = ip.Unmap()
 			if !Internet(ip) || slices.Contains(denied, ip) {
 				continue
 			}
+			candidates = append(candidates, ip)
+		}
+		// Don't wait for all AAAA records to time out before trying IPv4.
+		if len(candidates) > 2 && candidates[0].Is6() {
+			if i := slices.IndexFunc(candidates, netip.Addr.Is4); i > 1 {
+				candidates[1], candidates[i] = candidates[i], candidates[1]
+			}
+		}
+		var last error = errors.New("destination not permitted")
+		for i, ip := range candidates {
 			d := net.Dialer{}
-			if iface != "" {
-				device, e := net.InterfaceByName(iface)
-				if e != nil {
-					return nil, e
-				}
+			if device != nil {
 				addrs, e := device.Addrs()
 				if e != nil {
 					return nil, e
@@ -93,11 +113,24 @@ func Egress(iface string, excluded []netip.Addr) DialFunc {
 					break
 				}
 				if d.LocalAddr == nil {
+					// No address of this family on the exit interface, try the next.
 					continue
 				}
 				physical.Bind(&d, device, ip.Is4())
 			}
-			c, e := d.DialContext(ctx, proto, net.JoinHostPort(ip.String(), port))
+			dctx := ctx
+			var stop context.CancelFunc
+			if i < len(candidates)-1 {
+				wait := 4 * time.Second
+				if i == 0 && ip.Is6() && candidates[1].Is4() {
+					wait = 1200 * time.Millisecond
+				}
+				dctx, stop = context.WithTimeout(ctx, wait)
+			}
+			c, e := d.DialContext(dctx, proto, net.JoinHostPort(ip.String(), port))
+			if stop != nil {
+				stop()
+			}
 			if e == nil {
 				return c, nil
 			}
@@ -105,6 +138,14 @@ func Egress(iface string, excluded []netip.Addr) DialFunc {
 		}
 		return nil, last
 	}
+}
+
+// v4Rank orders IPv6 addresses before IPv4 ones (AAAA before A).
+func v4Rank(ip netip.Addr) int {
+	if ip.Unmap().Is4() {
+		return 1
+	}
+	return 0
 }
 
 type Server struct {
@@ -181,6 +222,7 @@ func (srv *Server) handle(ctx context.Context, c net.Conn, public bool) {
 	case s.CommandConnect:
 		remote, e := srv.Dial(ctx, "tcp", req.DstAddr.String())
 		if e != nil {
+			log.Printf("proxy dial %s: %v", req.DstAddr.String(), e)
 			reply(c, s.RepRuleFailure, none)
 			return
 		}

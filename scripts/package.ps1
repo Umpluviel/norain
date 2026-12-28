@@ -42,11 +42,11 @@ try {
     $notice.ToString() | Set-Content -LiteralPath build/THIRD-PARTY-NOTICES.txt -Encoding utf8
     $packages = @()
     foreach ($os in 'linux','windows') {
-        $dest = "build/Norain3-3.0.0-$os-amd64"
+        $dest = "build/Norain3-3.0.1-$os-amd64"
         $null = New-Item -ItemType Directory -Force -Path "$dest/docs"
         $files = @('README.md','Norain3.0开发目标.md','build/THIRD-PARTY-NOTICES.txt')
         if ($os -eq 'windows') {
-            $files += @('build/norain3.exe',$dll,'build/Norain-Desktop.exe')
+            $files += @('build/norain3.exe',$dll,'build/Norain-Desktop.exe','scripts/Norain3-Login.ps1')
             Copy-Item -LiteralPath (Join-Path $Driver 'LICENSE.txt') -Destination "$dest/Wintun-LICENSE.txt"
         } else { $files += 'build/linux-amd64/norain3' }
         Copy-Item -LiteralPath $files -Destination $dest
@@ -66,7 +66,7 @@ try {
         } finally { $zip.Dispose() }
         $packages += "$dest.zip"
     }
-    $winPackage=(Resolve-Path 'build/Norain3-3.0.0-windows-amd64.zip').Path
+    $winPackage=(Resolve-Path 'build/Norain3-3.0.1-windows-amd64.zip').Path
     $hash=(Get-FileHash $winPackage).Hash
     $compiler=Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
     & $compiler /nologo /target:winexe /optimize+ /platform:x64 /codepage:65001 /r:System.IO.Compression.dll /r:Microsoft.CSharp.dll /win32manifest:desktop\app.manifest /win32icon:build\norain.ico "/resource:$winPackage,payload.$hash" /out:build\Norain3-Setup.exe installer\windows\Setup.cs
@@ -75,13 +75,13 @@ try {
     $env:GOOS='linux'
     $payload='installer/linux/payload.zip'
     if (Test-Path -LiteralPath $payload) { throw "Unexpected existing $payload" }
-    Copy-Item -LiteralPath 'build/Norain3-3.0.0-linux-amd64.zip' -Destination $payload
+    Copy-Item -LiteralPath 'build/Norain3-3.0.1-linux-amd64.zip' -Destination $payload
     try {
         go build -tags installer -trimpath -buildvcs=false -ldflags='-s -w' -o build/Norain3-Setup-linux-amd64 ./installer/linux
         if ($LASTEXITCODE) { throw 'Linux setup build failed' }
     } finally { Remove-Item -LiteralPath $payload }
     $packages += 'build/Norain3-Setup-linux-amd64'
-    $source = 'build/Norain3-3.0.0-source.zip'
+    $source = 'build/Norain3-3.0.1-source.zip'
     $include = @('README.md','Norain3.0开发目标.md','go.mod','go.sum','.gitignore','.gitattributes','build/THIRD-PARTY-NOTICES.txt') + $docs
     $include += 'internal/proxy/data/domains.gz','internal/proxy/data/cn.cidr','internal/proxy/data/NOTICES.txt'
     foreach ($file in Get-ChildItem -LiteralPath cmd,desktop,internal,scripts,tests,installer -File -Recurse) {

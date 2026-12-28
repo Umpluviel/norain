@@ -61,7 +61,7 @@ namespace Norain {
             iface=Pick(use,22,208,148);mode=Pick(use,182,208,250);
             mode.Items.AddRange(new[]{"自动分流","增强自动分流","全局代理","指定代理，其余直连","指定直连，其余代理","自定义规则"});
             if(File.Exists(RulesPath))ruleSets[1]=File.ReadAllText(RulesPath);
-            mode.SelectedIndex=0;
+            mode.SelectedIndex=File.Exists(RulesPath)?1:0;
             var hint=Txt(use,"",22,244,410,60,13,false,Muted);
             target=Input(use,22,311,278);target.Text="www.baidu.com";
             var check=Btn(use,"预览分流",308,308,124,Preview);

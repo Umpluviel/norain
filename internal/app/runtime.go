@@ -25,6 +25,7 @@ import (
 type Request struct {
 	PauseSystemProxy                                              bool
 	Action, Name, Peer, ID, Folder, Interface, Rules, Mode, Label string
+	Family                                                        string
 	Paths, Allow, Capture                                         []string
 	Port                                                          uint16
 	Public                                                        proxy.Public
@@ -43,6 +44,7 @@ type Snapshot struct {
 	TunName                                                             string
 	SystemProxyPaused                                                   bool
 	Device, IP, Owner, Mode, Rules, ProxyStats, ExitName, ExitInterface string
+	Family                                                              string
 	Version                                                             uint64
 	System                                                              bool
 	Peers                                                               []network.Status
@@ -66,6 +68,8 @@ type Runtime struct {
 	physicalInterface string
 	bypassError       string
 	exitID            string
+	family            string
+	dnsRestore        func() error
 	membership        Membership
 	ctx               context.Context
 	cancel            context.CancelFunc
@@ -97,6 +101,10 @@ type Membership interface {
 }
 
 func NewWithMembership(ctx context.Context, n *network.Node, r identity.Roster, dir string, membership Membership) (*Runtime, error) {
+	// Clear stale policy entries left by a crashed instance.
+	if n.Tunnel.Net == nil {
+		proxy.CleanDNS(n.Tunnel.Name)
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	me, _ := r.ByIP(n.Tunnel.IP)
 	a := &Runtime{ctx: ctx, cancel: cancel, node: n, r: r, me: me, clients: map[string]*http.Client{}, exits: map[string]record{}, busy: map[string]bool{}}
@@ -312,6 +320,7 @@ func (a *Runtime) state() Snapshot {
 	}
 	s.SystemProxyPaused = a.restoreProxy != nil
 	s.BypassError = a.bypassError
+	s.Family = a.family
 	s.WholeNetwork = cfg.WholeNetwork
 	s.TunName = a.node.Tunnel.Name
 	for _, m := range a.r.Members {
@@ -346,6 +355,7 @@ func (a *Runtime) state() Snapshot {
 	}
 	return s
 }
+
 func (a *Runtime) stopProxy() error {
 	var restoreErr error
 	if a.restoreProxy != nil {
@@ -353,6 +363,12 @@ func (a *Runtime) stopProxy() error {
 		if restoreErr == nil {
 			a.restoreProxy = nil
 		}
+	}
+	if a.dnsRestore != nil {
+		if err := a.dnsRestore(); err != nil {
+			return errors.Join(restoreErr, err)
+		}
+		a.dnsRestore = nil
 	}
 	if a.routes != nil {
 		if e := a.routes.Close(); e != nil {
@@ -374,6 +390,7 @@ func (a *Runtime) stopProxy() error {
 	a.bypassError = ""
 	a.exitID = ""
 	a.rules = ""
+	a.family = ""
 	return restoreErr
 }
 func (a *Runtime) use(q Request) error {
@@ -458,6 +475,12 @@ func (a *Runtime) use(q Request) error {
 		}
 		capture = append(capture, p)
 	}
+	if q.Family != "" && q.Family != "auto" && q.Family != "both" && q.Family != "4" && q.Family != "6" {
+		return errors.New("地址族可选 auto / both / 4 / 6")
+	}
+	if q.Family != "" && len(capture) > 0 {
+		return errors.New("不能同时指定 -family 和 -capture")
+	}
 	var exclude []netip.Addr
 	for _, m := range a.r.Members {
 		if ep, e := netip.ParseAddrPort(m.Address); e == nil {
@@ -467,6 +490,11 @@ func (a *Runtime) use(q Request) error {
 	dev, e := net.InterfaceByName(q.Interface)
 	if e != nil {
 		return e
+	}
+	family := "custom"
+	var dns netip.Addr
+	if len(capture) == 0 {
+		family, capture, dns = chooseCapture(q.Family, func() bool { return usableIPv6(a.ctx, dev) })
 	}
 	a.node.SetPhysical(dev)
 	defer func() {
@@ -487,6 +515,11 @@ func (a *Runtime) use(q Request) error {
 		selected = func(ctx context.Context, proto, target string) (net.Conn, error) {
 			return selector.dial(ctx, a, proto, target)
 		}
+	} else {
+		// Fixed exit is also the remote-DNS/dial path for this connection mode.
+		selected = func(ctx context.Context, proto, target string) (net.Conn, error) {
+			return x.Dial(ctx, a.node.Tunnel, proto, target)
+		}
 	}
 	engine, e := proxy.RunSelected(a.ctx, a.node.Tunnel, policy, a.lookup, proxy.Egress(q.Interface, nil), selected)
 	if e != nil {
@@ -499,6 +532,16 @@ func (a *Runtime) use(q Request) error {
 	}
 	a.engine = engine
 	a.routes = routes
+	// DNS goes through TUN: point the interface resolver at a virtual address
+	// and rank it ahead of the physical adapter. Direct names are resolved by
+	// the host's own resolvers, proxied names at the exit.
+	if dns.IsValid() {
+		engine.SetDNS(dns, proxy.LocalDNS(dev.Index), proxy.LocalDial(q.Interface))
+		a.dnsRestore, e = proxy.ConfigureDNS(a.node.Tunnel.Name, dns.String())
+		if e != nil {
+			return errors.Join(e, a.stopProxy())
+		}
+	}
 	a.syncBypass(a.node.Status())
 	if q.PauseSystemProxy {
 		a.restoreProxy, e = proxy.PauseManualProxy()
@@ -508,6 +551,7 @@ func (a *Runtime) use(q Request) error {
 	}
 	a.rules = text
 	a.mode = q.Mode
+	a.family = family
 	a.exitID = x.ID
 	a.physicalInterface = q.Interface
 	if auto {

@@ -26,7 +26,11 @@ func main() {
 			log.Fatal(srv.ListenAndServe())
 		}()
 	}
-	c, e := net.ListenPacket("udp4", "11.22.33.44:53")
+	go serveDNS("8.8.8.8:53")
+	serveDNS("11.22.33.44:53")
+}
+func serveDNS(addr string) {
+	c, e := net.ListenPacket("udp4", addr)
 	if e != nil {
 		log.Fatal(e)
 	}

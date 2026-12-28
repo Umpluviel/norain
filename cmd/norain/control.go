@@ -197,7 +197,8 @@ func (d profile) invoke(ctx context.Context, args []string) error {
 	f.StringVar(&q.Mode, "mode", "global", "auto / enhanced / global / include / exclude / custom")
 	f.StringVar(&q.Label, "label", "", "独立公网授权名称")
 	allow := f.String("allow", "", "成员名，逗号分隔")
-	capture := f.String("capture", "", "只接管列出的 CIDR，默认双栈")
+	capture := f.String("capture", "", "只接管列出的 CIDR，不改系统 DNS")
+	family := f.String("family", "", "代理地址族 auto（默认）/ both / 4 / 6")
 	port := f.Uint("port", 1080, "网内端口")
 	rules := f.String("rules", "", "规则文件")
 	outFile := f.String("out", "", "导出的单节点订阅文件")
@@ -209,6 +210,7 @@ func (d profile) invoke(ctx context.Context, args []string) error {
 		return errors.New("invalid port")
 	}
 	q.Port = uint16(*port)
+	q.Family = *family
 	if *allow != "" {
 		q.Allow = strings.Split(*allow, ",")
 	}
@@ -217,6 +219,13 @@ func (d profile) invoke(ctx context.Context, args []string) error {
 	}
 	if action == "rules" && *rules == "" {
 		return errors.New("请用 -rules 指定规则文件，空文件表示清除规则")
+	}
+	if action == "use" && q.Mode == "enhanced" && *rules == "" {
+		b, err := os.ReadFile(d.path("enhanced-rules.txt"))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		q.Rules = string(b)
 	}
 	if *rules != "" {
 		b, e := os.ReadFile(*rules)

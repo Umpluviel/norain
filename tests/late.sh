@@ -21,6 +21,9 @@ cleanup() {
   fi
 }
 touch "$work/.lab"
+printf '#!/bin/sh\nexit 1\n' >"$work/resolvectl"
+chmod 700 "$work/resolvectl"
+export PATH="$work:$PATH"
 trap cleanup EXIT
 ns() { local n=$1; shift; nsenter -t "${space[$n]}" -n -- "$@"; }
 ctl() { local n=$1; shift; ns "$n" "$bin" -dir "$work/$n" "$@"; }

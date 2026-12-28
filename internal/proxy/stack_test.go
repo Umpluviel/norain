@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 func TestNetworkGrant(t *testing.T) {
@@ -47,6 +49,29 @@ func TestGrantAfterRejoin(t *testing.T) {
 		t.Fatal("grant restored after rejoin")
 	}
 }
+func TestExitTargetUsesLearnedDomain(t *testing.T) {
+	e := &Engine{cache: map[netip.Addr]mapping{}}
+	name := dnsmessage.MustNewName("example.com.")
+	res := dnsmessage.Resource{
+		Header: dnsmessage.ResourceHeader{Name: name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
+		Body:   &dnsmessage.AResource{A: [4]byte{198, 51, 100, 3}},
+	}
+	e.learn("example.com", []dnsmessage.Resource{res})
+	dst := netip.MustParseAddrPort("198.51.100.3:443")
+	e.mu.Lock()
+	v := e.cache[dst.Addr()]
+	e.mu.Unlock()
+	if v.name != "example.com" || !time.Now().Before(v.until) {
+		t.Fatalf("learned %+v", v)
+	}
+	if got := exitTarget(dst, v.name); got != "example.com:443" {
+		t.Fatal(got)
+	}
+	if got := exitTarget(dst, ""); got != "198.51.100.3:443" {
+		t.Fatal(got)
+	}
+}
+
 func TestPolicy(t *testing.T) {
 	p, e := Parse("DOMAIN,one.example,REJECT\nDOMAIN-SUFFIX,example,A\nIP-CIDR6,2001:db8::/32,REJECT\nIP-CIDR,1.2.3.0/24,A\nMATCH,DIRECT", func(s string) bool { return s == "A" })
 	if e != nil {

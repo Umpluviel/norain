@@ -1,6 +1,6 @@
 package main
 
-const version = "3.0.0"
+const version = "3.0.1"
 const intro = `Norain ` + version + `  |  私有组网 · 网络代理 · 文件互传
 
 用法  norain3 [-dir 配置目录] 命令 [子命令] [选项]
@@ -67,7 +67,9 @@ const proxyHelp = `代理  ·  norain3 proxy 子命令
           测试地址为 speed.cloudflare.com 和 www.apple.com
   use     -exit A -iface 网卡 [-mode 模式] [-rules 文件] [-capture CIDR,...]
           -exit auto 或省略出口时测速择优，失败时重选，不回退直连
-          需要本机以 -tun 运行。默认接管双栈，可指定网段缩小范围
+          需要本机以 -tun 运行。-family auto（默认）探测 IPv6 后选择 IPv4 或双栈
+          可指定 -family 4|6|both。完整接管时配置虚拟 DNS，-capture 不改 DNS
+          enhanced 省略 -rules 时读取当前配置目录的 enhanced-rules.txt
           Windows 可加 -pause-system-proxy 暂停手动系统代理，正常停用时恢复
   explain -target 域名或IP [-ip 已知解析地址] [-rules 文件]
           离线预览自动分流，不连接目标，不需要启动节点

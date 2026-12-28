@@ -24,6 +24,10 @@ cleanup() {
   fi
 }
 touch "$work/.lab"
+# Network namespaces share the host D-Bus. Never modify its resolver.
+printf '#!/bin/sh\nexit 1\n' >"$work/resolvectl"
+chmod 700 "$work/resolvectl"
+export PATH="$work:$PATH"
 trap cleanup EXIT
 ns() { local n=$1; shift; nsenter -t "${space[$n]}" -n -- "$@"; }
 ctl() { local n=$1; shift; ns "$n" "$bin" -dir "$work/$n" "$@"; }
@@ -52,6 +56,7 @@ for n in A B E Phone; do
 done
 for x in 44 45 46 47; do ns E ip addr add "11.22.33.$x/32" dev lo; done
 ns E ip -6 addr add 2600:ab::44/128 dev lo nodad
+ns E ip addr add 8.8.8.8/32 dev lo
 ns E ip addr add 119.29.29.29/32 dev lo
 ns E ip -6 addr add 2400:3200::1/128 dev lo nodad
 nsenter -t "${space[E]}" -n -- env NORAIN_NETNS_FIXTURE=yes "$fixture" >"$work/E.log" 2>&1 &
@@ -108,7 +113,7 @@ ctl B proxy withdraw
 echo "single-node TLS subscription and revocation OK"
 fetch() { ns B curl --noproxy '*' -fsS --max-time 5 "http://$1:8000/"; }
 test "$(fetch 11.22.33.44)" = 192.0.2.2
-ctl B proxy use -exit A -mode auto -iface lan
+ctl B proxy use -exit A -family both -mode auto -iface lan
 test "$(fetch 11.22.33.44)" = 192.0.2.1
 test "$(fetch 119.29.29.29)" = 192.0.2.2
 test "$(fetch '[2400:3200::1]')" = fd66:1::2
@@ -119,28 +124,40 @@ test "$(fetch 11.22.33.47)" = 192.0.2.2
 ctl B proxy list | jq -er '.ProxyStats|select(contains("国内域名表"))'
 ctl B proxy stop
 printf 'IP-CIDR,119.29.29.29/32,PROXY\nIP-CIDR,11.22.33.44/32,REJECT\n' >"$work/auto"
-ctl B proxy use -exit A -mode auto -rules "$work/auto" -iface lan
+ctl B proxy use -exit A -family both -mode auto -rules "$work/auto" -iface lan
 test "$(fetch 119.29.29.29)" = 192.0.2.1
 if fetch 11.22.33.44 2>/dev/null; then echo "auto override leaked";exit 1;fi
 test "$(fetch '[2400:3200::1]')" = fd66:1::2
 ctl B proxy stop
 echo "Auto routing verified by IPv4/IPv6 source, DNS, PROXY and REJECT overrides"
-ctl B proxy use -exit A -mode global -iface lan
+ctl B proxy use -exit A -family both -mode global -iface lan
 test "$(fetch 11.22.33.44)" = 192.0.2.1
 ctl B proxy stop
 echo 'IP-CIDR,11.22.33.44/32,A' >"$work/include"
-ctl B proxy use -exit A -mode include -rules "$work/include" -iface lan
+ctl B proxy use -exit A -family both -mode include -rules "$work/include" -iface lan
 test "$(fetch 11.22.33.44)" = 192.0.2.1
 test "$(fetch 11.22.33.45)" = 192.0.2.2
 ctl B proxy stop
 echo 'IP-CIDR,11.22.33.45/32,DIRECT' >"$work/exclude"
-ctl B proxy use -exit A -mode exclude -rules "$work/exclude" -iface lan
+ctl B proxy use -exit A -family both -mode exclude -rules "$work/exclude" -iface lan
 test "$(fetch 11.22.33.44)" = 192.0.2.1
 test "$(fetch 11.22.33.45)" = 192.0.2.2
 ctl B proxy stop
 echo "Global, include and exclude presets OK"
+ctl B proxy use -exit A -family 6 -mode global -iface lan
+for transport in +tcp +notcp; do
+  test "$(ns B dig "$transport" @fd66:6e6f:7261:696e::53 dns.lab.example A +short +time=12 +tries=1)" = 11.22.33.47
+done
+ctl B proxy stop
+echo "IPv6 virtual DNS via backup resolver, TCP and UDP OK"
+printf 'DOMAIN,override.lab.example,DIRECT\n' >"$work/B/enhanced-rules.txt"
+ctl B proxy use -exit A -family 4 -mode enhanced -iface lan
+test "$(fetch 11.22.33.44)" = 192.0.2.1
+test "$(ns B curl --noproxy '*' -fsS --max-time 6 -H 'Host: override.lab.example' http://11.22.33.44:8000/)" = 192.0.2.2
+ctl B proxy stop
+echo "Saved enhanced rules and HTTP Host before routing OK"
 printf 'DOMAIN-SUFFIX,lab.example,A\nIP-CIDR,11.22.33.45/32,DIRECT\nIP-CIDR,11.22.33.46/32,REJECT\nIP-CIDR,11.22.33.47/32,DIRECT\nIP-CIDR6,2600:ab::/64,A\nMATCH,A\n' >"$work/policy"
-ctl B proxy use -exit A -mode custom -rules "$work/policy" -iface lan
+ctl B proxy use -exit A -family both -mode custom -rules "$work/policy" -iface lan
 ns B ip route get 11.22.33.44
 ns B ip route get 10.66.0.1
 test "$(fetch 11.22.33.44)" = 192.0.2.1

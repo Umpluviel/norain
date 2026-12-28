@@ -1,6 +1,6 @@
-# Norain 3.0.0
+# Norain 3.0.1
 
-[下载正式版](https://github.com/Umpluviel/norain/releases/tag/3.0.0) · [使用与验收](docs/使用与验收.md) · [校验文件](https://github.com/Umpluviel/norain/releases/download/3.0.0/SHA256SUMS.txt)
+[下载正式版](https://github.com/Umpluviel/norain/releases/tag/3.0.1) · [使用与验收](docs/使用与验收.md) · [校验文件](https://github.com/Umpluviel/norain/releases/download/3.0.1/SHA256SUMS.txt)
 
 运行 `norain3 version` 查看版本。首次从旧架构的开发版迁移时，请保留旧配置备份并使用独立目录，按本版流程创建或加入网络。无需同时运行两套系统代理。
 
@@ -98,7 +98,7 @@ Linux 包先执行 `chmod +x ./norain3`，然后运行 `./norain3 demo`。演示
 
 - Linux 需要可用的 `/dev/net/tun`、iproute2 与相应网络管理权限。
 - Windows 需要管理员权限以及程序旁的官方 [Wintun 0.14.1](https://www.wintun.net/) 对应架构 DLL。Windows x64 包含原版 DLL 和许可。系统模式启动前校验 DLL 摘要。Windows 系统网卡尚待实机验证。
-- 系统模式新建 `norain3`，MTU 为 1280，虚拟网段固定为 `10.66.0.0/24`。程序检查同名接口和接口地址冲突。使用前也应确认没有其他业务依赖这个网段。主动启用代理时会额外添加临时路由或路由策略，正常停用时撤回。DNS 服务器和防火墙保持不变。Windows 可以勾选“暂停 Windows 手动代理，停止时恢复”，或在 `proxy use` 后加 `-pause-system-proxy`。默认不修改系统代理。此选项保留旧地址和进程，正常停止时仅在地址未变且仍为停用状态时恢复。若进程被强杀或断电，请检查 Windows 的手动代理开关。
+- 系统模式新建 `norain3`，MTU 为 1280，虚拟网段固定为 `10.66.0.0/24`。程序检查同名接口和接口地址冲突。使用前也应确认没有其他业务依赖这个网段。主动启用代理时会额外添加临时路由或路由策略，正常停用时撤回。完整接管时，Windows 和可用的 systemd-resolved 会临时使用虚拟 DNS，正常停用时还原。使用 `-capture` 时保留系统 DNS。程序不修改防火墙。Windows 可以勾选“暂停 Windows 手动代理，停止时恢复”，或在 `proxy use` 后加 `-pause-system-proxy`。默认不修改系统代理。此选项保留旧地址和进程，正常停止时仅在地址未变且仍为停用状态时恢复。若进程被强杀或断电，请检查 Windows 的手动代理开关。
 - 只在可信测试组使用。成员之间可访问系统允许从虚拟接口访问的服务。防火墙可能限制 ICMP 或其他入站流量。
 
 ### 服务、诊断与撤销

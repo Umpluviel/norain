@@ -188,7 +188,7 @@ namespace Norain {
             });
             health=Txt(rail,"正在启动",25,646,160,29,14,true,Mint);
             health.Anchor=AnchorStyles.Left|AnchorStyles.Bottom;
-            Txt(rail,"3.0.0   /   正式版",25,676,165,26,12,false,Color.FromArgb(159,191,192)).Anchor=health.Anchor;
+            Txt(rail,"3.0.1   /   正式版",25,676,165,26,12,false,Color.FromArgb(159,191,192)).Anchor=health.Anchor;
             title=Txt(this,tabs[0],232,20,285,56,26,true);
             chip=Txt(this,"连接中",738,28,350,40,14,true,Accent);chip.TextAlign=ContentAlignment.MiddleRight;chip.Anchor=RightTop;
             message=Txt(this,"",232,692,858,32,13,false,Muted);message.Anchor=AnchorStyles.Bottom|AnchorStyles.Left|AnchorStyles.Right;
