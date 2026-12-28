@@ -109,7 +109,32 @@ if [[ -n "${proc[client]:-}" ]]; then
 fi
 test "$(ns Phone curl --noproxy '*' -sS --cacert "$work/tls.crt" "$url" -o /dev/null -w '%{http_code}')" = 404
 test "$(ns Phone curl --noproxy '*' -sS --cacert "$work/tls.crt" "$url_b" -o /dev/null -w '%{http_code}')" = 200
+# Each client's local flows use the other exit. The exit's forwarded
+# traffic must use its own physical interface, including UDP DNS.
+ctl B proxy use -exit A -family both -mode enhanced -iface lan
+ctl A proxy use -exit B -family both -mode global -iface lan
+cross_fetch() { ns "$1" curl --noproxy '*' -fsS --max-time 6 http://11.22.33.44:8000/; }
+test "$(cross_fetch A)" = 192.0.2.2
+test "$(cross_fetch B)" = 192.0.2.1
+test "$(ns A dig @11.22.33.44 forward.example A +short +time=5 +tries=1)" = 11.22.33.47
+grep -q 'DNS 192.0.2.2:' "$work/E.log"
+ctl A proxy stop
+test "$(cross_fetch B)" = 192.0.2.1
 ctl B proxy withdraw
+test "$(cross_fetch B)" = 192.0.2.1
+ctl B proxy provide -name Concurrent -allow A
+for _ in {1..15}; do
+  if ctl A proxy list | jq -e 'any(.Exits[]?; .Device=="B" and .Name=="Concurrent" and .State=="ready")' >/dev/null; then break; fi
+  sleep 1
+done
+ctl A proxy use -exit B -mode global -family 4 -iface lan
+test "$(cross_fetch A)" = 192.0.2.2
+test "$(cross_fetch B)" = 192.0.2.1
+ctl B proxy stop
+test "$(cross_fetch A)" = 192.0.2.2
+ctl A proxy stop
+ctl B proxy withdraw
+echo "Mutual exit TCP and UDP, both startup orders, independent stop and withdraw OK"
 echo "single-node TLS subscription and revocation OK"
 fetch() { ns B curl --noproxy '*' -fsS --max-time 5 "http://$1:8000/"; }
 test "$(fetch 11.22.33.44)" = 192.0.2.2

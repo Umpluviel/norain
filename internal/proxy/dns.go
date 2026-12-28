@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -222,6 +223,28 @@ func dnsError(q dnsmessage.Message, rcode dnsmessage.RCode) []byte {
 		return nil
 	}
 	return out
+}
+
+// Bind DNS for guest traffic to the physical interface as well as its data.
+func physicalResolver(iface string, servers []netip.Addr) *net.Resolver {
+	dial := LocalDial(iface)
+	var next atomic.Uint32
+	return &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		if len(servers) == 0 {
+			return nil, net.ErrClosed
+		}
+		start := int((next.Add(1) - 1) % uint32(len(servers)))
+		var last error
+		for i := range servers {
+			ip := servers[(i+start)%len(servers)]
+			c, err := dial(ctx, network, netip.AddrPortFrom(ip, 53).String())
+			if err == nil {
+				return c, nil
+			}
+			last = err
+		}
+		return nil, last
+	}}
 }
 
 // LocalDial dials directly through the physical interface, allowing private

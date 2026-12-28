@@ -45,6 +45,10 @@ func Internet(ip netip.Addr) bool {
 	return true
 }
 func Egress(iface string, excluded []netip.Addr) DialFunc {
+	return egressWithResolver(iface, excluded, net.DefaultResolver)
+}
+
+func egressWithResolver(iface string, excluded []netip.Addr, resolver *net.Resolver) DialFunc {
 	return func(ctx context.Context, proto, target string) (net.Conn, error) {
 		ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		defer cancel()
@@ -52,7 +56,7 @@ func Egress(iface string, excluded []netip.Addr) DialFunc {
 		if e != nil || host == "" || port == "0" {
 			return nil, errors.New("invalid destination")
 		}
-		ips, e := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		ips, e := resolver.LookupNetIP(ctx, "ip", host)
 		if e != nil {
 			return nil, e
 		}

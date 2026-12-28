@@ -42,16 +42,19 @@ type Config struct {
 	Tickets         map[string]Ticket
 }
 type Provider struct {
-	ctx       context.Context
-	t         *tunnel.Tunnel
-	me        identity.Member
-	roster    identity.Roster
-	file      string
-	mu        sync.RWMutex
-	cfg       Config
-	stop      context.CancelFunc
-	listeners []net.Listener
-	testDial  DialFunc
+	ctx        context.Context
+	t          *tunnel.Tunnel
+	me         identity.Member
+	roster     identity.Roster
+	file       string
+	mu         sync.RWMutex
+	cfg        Config
+	stop       context.CancelFunc
+	listeners  []net.Listener
+	testDial   DialFunc
+	capture    string
+	captureDNS []netip.Addr
+	forward    *net.Resolver
 }
 
 func NewProvider(ctx context.Context, t *tunnel.Tunnel, r identity.Roster, dir string) (*Provider, error) {
@@ -231,6 +234,48 @@ func (p *Provider) Configure(port uint16, name, iface string, ids []string, pub 
 	}
 	return e
 }
+
+// Pin before installing TUN routes. Wait for unbound connects to finish.
+func (p *Provider) SetCapture(iface string, dns []netip.Addr) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.capture, p.captureDNS = iface, slices.Clone(dns)
+	p.forward = p.forwardResolver(p.cfg.Interface)
+}
+
+func (p *Provider) forwardResolver(iface string) *net.Resolver {
+	if p.capture == "" {
+		return net.DefaultResolver
+	}
+	servers := p.captureDNS
+	if iface == "" {
+		iface = p.capture
+	} else if iface != p.capture {
+		servers = nil
+		if dev, err := net.InterfaceByName(iface); err == nil {
+			servers = LocalDNS(dev.Index)
+		}
+	}
+	return physicalResolver(iface, servers)
+}
+
+// Forward through this machine even when it uses the same peer as an exit.
+func (p *Provider) forwardDial(iface string, excluded []netip.Addr) DialFunc {
+	return func(ctx context.Context, proto, target string) (net.Conn, error) {
+		p.mu.RLock()
+		if p.capture == "" {
+			defer p.mu.RUnlock()
+			return Egress(iface, excluded)(ctx, proto, target)
+		}
+		dev, resolver := p.capture, p.forward
+		p.mu.RUnlock()
+		if iface != "" {
+			dev = iface
+		}
+		return egressWithResolver(dev, excluded, resolver)(ctx, proto, target)
+	}
+}
+
 func (p *Provider) start(c Config) error {
 	l, e := p.t.ListenTCP(c.Port)
 	if e != nil {
@@ -240,6 +285,7 @@ func (p *Provider) start(c Config) error {
 	ctx, cancel := context.WithCancel(p.ctx)
 	p.stop = cancel
 	p.cfg = c
+	p.forward = p.forwardResolver(c.Interface)
 	excluded := []netip.Addr{}
 	for _, m := range p.roster.Members {
 		if a, e := netip.ParseAddrPort(m.Address); e == nil {
@@ -247,14 +293,14 @@ func (p *Provider) start(c Config) error {
 		}
 	}
 	if c.Public.Host != "" {
-		ips, e := net.DefaultResolver.LookupNetIP(ctx, "ip", c.Public.Host)
+		ips, e := p.forward.LookupNetIP(ctx, "ip", c.Public.Host)
 		if e != nil {
 			p.close()
 			return e
 		}
 		excluded = append(excluded, ips...)
 	}
-	dial := Egress(c.Interface, excluded)
+	dial := p.forwardDial(c.Interface, excluded)
 	if p.testDial != nil {
 		dial = p.testDial
 	}

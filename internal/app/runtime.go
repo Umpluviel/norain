@@ -386,6 +386,9 @@ func (a *Runtime) stopProxy() error {
 		a.selection = nil
 	}
 	a.physicalInterface = ""
+	if a.provider != nil {
+		a.provider.SetCapture("", nil)
+	}
 	a.node.SetPhysical(nil)
 	a.bypassError = ""
 	a.exitID = ""
@@ -402,9 +405,6 @@ func (a *Runtime) use(q Request) error {
 	}
 	if a.restoreProxy != nil {
 		return errors.New("请先重试停止代理，恢复上次的系统代理设置")
-	}
-	if a.provider.Config().Port != 0 {
-		return errors.New("请先注销本机出口，避免转发环路")
 	}
 	if q.Mode == "" {
 		q.Mode = "global"
@@ -525,8 +525,11 @@ func (a *Runtime) use(q Request) error {
 	if e != nil {
 		return e
 	}
+	servers := proxy.LocalDNS(dev.Index)
+	a.provider.SetCapture(q.Interface, servers)
 	routes, e := proxy.InstallRoutes(q.Interface, a.node.Tunnel.Name, exclude, capture)
 	if e != nil {
+		a.provider.SetCapture("", nil)
 		engine.Close()
 		return e
 	}
@@ -536,7 +539,7 @@ func (a *Runtime) use(q Request) error {
 	// and rank it ahead of the physical adapter. Direct names are resolved by
 	// the host's own resolvers, proxied names at the exit.
 	if dns.IsValid() {
-		engine.SetDNS(dns, proxy.LocalDNS(dev.Index), proxy.LocalDial(q.Interface))
+		engine.SetDNS(dns, servers, proxy.LocalDial(q.Interface))
 		a.dnsRestore, e = proxy.ConfigureDNS(a.node.Tunnel.Name, dns.String())
 		if e != nil {
 			return errors.Join(e, a.stopProxy())
@@ -615,9 +618,6 @@ func (a *Runtime) Do(ctx context.Context, q Request) (Reply, error) {
 	}
 	switch q.Action {
 	case "provide":
-		if a.engine != nil {
-			return out, errors.New("请先停止本机 TUN 代理")
-		}
 		if q.Port == 0 {
 			q.Port = 1080
 		}

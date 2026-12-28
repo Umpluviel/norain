@@ -73,7 +73,8 @@ const proxyHelp = `代理  ·  norain3 proxy 子命令
           Windows 可加 -pause-system-proxy 暂停手动系统代理，正常停用时恢复
   explain -target 域名或IP [-ip 已知解析地址] [-rules 文件]
           离线预览自动分流，不连接目标，不需要启动节点
-  stop    停止使用出口并恢复路由，保留组网
+  stop    停止使用出口并恢复路由，保留组网与本机共享
+          可同时提供和使用出口。成员流量经物理网卡转发，withdraw 仅撤销共享
   rules -rules 文件  在线更新增强自动分流规则，空文件清空，已有连接保持不变
   withdraw                      注销本机提供的出口
   export  -exit A -out node.yaml 导出本机网内配置，文件含凭据

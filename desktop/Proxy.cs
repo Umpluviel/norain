@@ -66,7 +66,7 @@ namespace Norain {
             target=Input(use,22,311,278);target.Text="www.baidu.com";
             var check=Btn(use,"预览分流",308,308,124,Preview);
             exit.SelectedIndexChanged+=(s,e)=>{
-                if(enable!=null)enable.Enabled=state!=null&&state.System&&state.Mode==""&&state.Port==0&&ExitID!="";
+                if(enable!=null)enable.Enabled=state!=null&&state.System&&state.Mode==""&&ExitID!="";
             };
             prediction=Txt(use,"输入域名或 IP，仅本地预判。",22,349,410,37,13,true,Accent);
             target.TextChanged+=(s,e)=>prediction.Text="";
@@ -98,7 +98,7 @@ namespace Norain {
             tickets=Btn(give,"订阅与授权",193,369,161,Tickets);
             offer=Btn(give,"保存并提供出口",22,454,175,Provide,true);
             withdraw=Btn(give,"注销出口",207,454,147,()=>{if(Ask("确认关闭出口并撤回授权？"))Act(new{Action="withdraw"});});
-            Txt(give,"公网入口默认关闭，授权只对本机出口生效。",22,501,333,49,13,false,Muted);
+            Txt(give,"可同时使用和提供出口。成员流量经本机物理网卡转发，公网入口默认关闭。",22,501,333,49,13,false,Muted);
         }
         void MeasureExits(){
             Note("正在通过各授权出口测试 HTTPS 可达性和下载表现…");
@@ -181,8 +181,8 @@ namespace Norain {
                 var id=ExitID;exitKey=newKey;exit.Items.Clear();exit.Items.AddRange(xs);
                 if(xs.Length>0)exit.SelectedIndex=Math.Max(0,Array.FindIndex(xs,v=>v.ID==id));
             }
-            mode.Enabled=iface.Enabled=exit.Enabled=!active;enable.Enabled=joined&&s.System&&!active&&s.Port==0&&ExitID!="";
-            tune.Enabled=!host.Attach&&(!joined||!s.System);stop.Enabled=active||(joined&&s.SystemProxyPaused);offer.Enabled=joined&&!active;
+            mode.Enabled=iface.Enabled=exit.Enabled=!active;enable.Enabled=joined&&s.System&&!active&&ExitID!="";
+            tune.Enabled=!host.Attach&&(!joined||!s.System);stop.Enabled=active||(joined&&s.SystemProxyPaused);offer.Enabled=joined;
             pauseSystem.Enabled=!active;
             if(active)pauseSystem.Checked=s.SystemProxyPaused;
             if(active&&!exit.DroppedDown){

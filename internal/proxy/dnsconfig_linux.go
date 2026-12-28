@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 )
 
@@ -29,7 +30,18 @@ func ConfigureDNS(iface, dns string) (func() error, error) {
 func CleanDNS(string) {}
 
 // LocalDNS lists the host's current resolvers from /etc/resolv.conf.
-func LocalDNS(_ int) []netip.Addr {
+func LocalDNS(index int) []netip.Addr {
+	if text, err := command("resolvectl", "dns", strconv.Itoa(index)); err == nil {
+		var list []netip.Addr
+		for _, field := range strings.Fields(text) {
+			if a, e := netip.ParseAddr(field); e == nil && a.IsGlobalUnicast() {
+				list = append(list, a)
+			}
+		}
+		if len(list) > 0 {
+			return list
+		}
+	}
 	b, err := os.ReadFile("/etc/resolv.conf")
 	if err == nil {
 		var list []netip.Addr
