@@ -112,6 +112,14 @@ test "$(ns Phone curl --noproxy '*' -sS --cacert "$work/tls.crt" "$url_b" -o /de
 # Each client's local flows use the other exit. The exit's forwarded
 # traffic must use its own physical interface, including UDP DNS.
 ctl B proxy use -exit A -family both -mode enhanced -iface lan
+await_b_exit() {
+  for _ in {1..20}; do
+    if ctl A proxy list | jq -e --arg name "$1" 'any(.Exits[]?; .Device=="B" and .Name==$name and .State=="ready")' >/dev/null; then return; fi
+    sleep 1
+  done
+  echo "Timeout discovering B exit $1"; exit 1
+}
+await_b_exit SecondExit
 ctl A proxy use -exit B -family both -mode global -iface lan
 cross_fetch() { ns "$1" curl --noproxy '*' -fsS --max-time 6 http://11.22.33.44:8000/; }
 test "$(cross_fetch A)" = 192.0.2.2
@@ -123,10 +131,7 @@ test "$(cross_fetch B)" = 192.0.2.1
 ctl B proxy withdraw
 test "$(cross_fetch B)" = 192.0.2.1
 ctl B proxy provide -name Concurrent -allow A
-for _ in {1..15}; do
-  if ctl A proxy list | jq -e 'any(.Exits[]?; .Device=="B" and .Name=="Concurrent" and .State=="ready")' >/dev/null; then break; fi
-  sleep 1
-done
+await_b_exit Concurrent
 ctl A proxy use -exit B -mode global -family 4 -iface lan
 test "$(cross_fetch A)" = 192.0.2.2
 test "$(cross_fetch B)" = 192.0.2.1

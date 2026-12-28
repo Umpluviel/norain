@@ -86,6 +86,22 @@ func TestIndependentProcesses(t *testing.T) {
 			manage(name, "join", "-file", filepath.Join(dir("A"), "network.nri"), "-id", id("A"))
 		}
 	}
+	// Installed commands must load the original mesh from an unrelated
+	// working directory, with an explicit -dir still taking precedence.
+	if err := os.WriteFile(filepath.Join(root, "norain.profile"), []byte(dir("A")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"A", "B"} {
+		args := []string{"network", "id"}
+		if name == "B" {
+			args = append([]string{"-dir", dir("B")}, args...)
+		}
+		check := exec.CommandContext(ctx, exe, args...)
+		check.Dir = dir("C")
+		if out, err := check.CombinedOutput(); err != nil || !strings.Contains(string(out), id(name)) {
+			t.Fatalf("profile selection for %s: %s %v", name, out, err)
+		}
+	}
 	// B only received version 2. It must discover C from A before ping succeeds.
 	var processes []*exec.Cmd
 	var logs []string
