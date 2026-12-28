@@ -139,11 +139,8 @@ func defaultProfile() string {
 }
 
 func run(ctx context.Context, args []string) error {
-	if len(args) == 1 && slices.Contains([]string{"version", "-version", "--version"}, args[0]) {
-		fmt.Println("Norain " + version)
-		return nil
-	}
 	f := flag.NewFlagSet("norain3", flag.ContinueOnError)
+	showVersion := f.Bool("version", false, "显示程序版本")
 	dir := f.String("dir", defaultProfile(), "device state directory")
 	f.Usage = func() { fmt.Println(usage) }
 	if e := f.Parse(args); e != nil {
@@ -154,6 +151,10 @@ func run(ctx context.Context, args []string) error {
 	}
 	d := profile(*dir)
 	args = f.Args()
+	if *showVersion || len(args) == 1 && args[0] == "version" {
+		fmt.Println("Norain " + version)
+		return nil
+	}
 	if len(args) > 0 && (args[0] == "help" || slices.Contains([]string{"-help", "--help", "-h"}, args[len(args)-1])) {
 		topic := args[0]
 		if topic == "help" && len(args) > 1 {
