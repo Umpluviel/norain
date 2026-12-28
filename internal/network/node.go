@@ -10,9 +10,11 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/pion/ice/v4"
@@ -77,6 +79,23 @@ func (opt Options) listenUDP(address string) (net.PacketConn, error) {
 		return nil, err
 	}
 	return lc.ListenPacket(context.Background(), "udp", address)
+}
+
+// After a roster change an accepted socket can briefly outlive the old
+// listener. Never enable address reuse or silently select another port.
+func listenControl(ctx context.Context, lc *net.ListenConfig, address string) (net.Listener, error) {
+	for attempt := 0; ; attempt++ {
+		ln, err := lc.Listen(ctx, "tcp", address)
+		busy := errors.Is(err, syscall.EADDRINUSE) || runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(10048)) // WSAEADDRINUSE
+		if !busy || attempt >= 8 {
+			return ln, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Duration(25<<min(attempt, 3)) * time.Millisecond):
+		}
+	}
 }
 
 func Start(ctx context.Context, k identity.Keys, r identity.Roster, opt Options) (*Node, error) {
@@ -155,7 +174,7 @@ func Start(ctx context.Context, k identity.Keys, r identity.Roster, opt Options)
 		if e != nil {
 			return nil, e
 		}
-		ln, e = lc.Listen(ctx, "tcp", opt.Listen)
+		ln, e = listenControl(ctx, lc, opt.Listen)
 		if e != nil {
 			return nil, e
 		}

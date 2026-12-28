@@ -1,6 +1,7 @@
 package network
 
 import (
+	"context"
 	"errors"
 	"net"
 	"slices"
@@ -9,6 +10,31 @@ import (
 
 	"norain.local/norain/internal/identity"
 )
+
+func TestControlRebind(t *testing.T) {
+	first, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	addr := first.Addr().String()
+	timer := time.AfterFunc(90*time.Millisecond, func() { first.Close() })
+	defer timer.Stop()
+	next, err := listenControl(t.Context(), &net.ListenConfig{}, addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.Close()
+	if next.Addr().String() != addr {
+		t.Fatal("control address changed")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if c, err := listenControl(ctx, &net.ListenConfig{}, addr); err == nil {
+		c.Close()
+		t.Fatal("cancelled rebind succeeded")
+	}
+}
 
 func TestMemberSyncWithoutOwner(t *testing.T) {
 	k, r := group(t, 4, false)
