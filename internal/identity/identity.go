@@ -1,0 +1,264 @@
+// Package identity owns device keys, enrollment and signed network snapshots.
+package identity
+
+import (
+	"bytes"
+	"crypto/ecdh"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/big"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"regexp"
+	"time"
+)
+
+var Subnet = netip.MustParsePrefix("10.66.0.0/24")
+var namePattern = regexp.MustCompile("^[a-zA-Z0-9_-]{1,32}$")
+
+type Device struct {
+	Name, Address string
+	Cert, WireKey []byte
+}
+
+type Keys struct {
+	Device            Device
+	Seed, WirePrivate []byte
+}
+
+func (k Keys) Signer() ed25519.PrivateKey { return ed25519.NewKeyFromSeed(k.Seed) }
+
+func (d Device) ID() string { h := sha256.Sum256(d.Cert); return hex.EncodeToString(h[:]) }
+
+func (d Device) Public() ed25519.PublicKey {
+	c, e := x509.ParseCertificate(d.Cert)
+	if e != nil {
+		return nil
+	}
+	p, _ := c.PublicKey.(ed25519.PublicKey)
+	return p
+}
+
+func ValidAddress(s string) bool {
+	a, e := netip.ParseAddrPort(s)
+	ip := a.Addr()
+	return e == nil && a.Port() != 0 && !ip.Is4In6() && ip.Zone() == "" && (ip.IsGlobalUnicast() || ip.IsLoopback()) && !Subnet.Contains(ip)
+}
+
+func (d Device) Validate() error {
+	if !namePattern.MatchString(d.Name) {
+		return errors.New("name must contain 1-32 letters, digits, _ or -")
+	}
+	if d.Address != "" && !ValidAddress(d.Address) {
+		return fmt.Errorf("invalid physical IP:port %q", d.Address)
+	}
+	c, e := x509.ParseCertificate(d.Cert)
+	if e != nil || len(d.Public()) != 32 || c.IsCA || c.VerifyHostname("norain.invalid") != nil || c.CheckSignature(c.SignatureAlgorithm, c.RawTBSCertificate, c.Signature) != nil {
+		return errors.New("invalid device certificate")
+	}
+	if len(d.WireKey) != 32 || bytes.Equal(d.WireKey, make([]byte, 32)) {
+		return errors.New("invalid WireGuard public key")
+	}
+	return nil
+}
+
+func Generate(name, addr string) (Keys, error) {
+	pub, key, e := ed25519.GenerateKey(rand.Reader)
+	if e != nil {
+		return Keys{}, e
+	}
+	w, e := ecdh.X25519().GenerateKey(rand.Reader)
+	if e != nil {
+		return Keys{}, e
+	}
+	now := time.Now()
+	t := &x509.Certificate{SerialNumber: big.NewInt(now.UnixNano()), DNSNames: []string{"norain.invalid"}, NotBefore: now.Add(-5 * time.Minute), NotAfter: now.Add(180 * 24 * time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}}
+	der, e := x509.CreateCertificate(rand.Reader, t, t, pub, key)
+	if e != nil {
+		return Keys{}, e
+	}
+	k := Keys{Device{name, addr, der, w.PublicKey().Bytes()}, key.Seed(), w.Bytes()}
+	return k, k.Device.Validate()
+}
+
+func (k Keys) Validate() error {
+	w, e := ecdh.X25519().NewPrivateKey(k.WirePrivate)
+	if e != nil || len(k.Seed) != 32 || !bytes.Equal(k.Signer().Public().(ed25519.PublicKey), k.Device.Public()) || !bytes.Equal(w.PublicKey().Bytes(), k.Device.WireKey) {
+		return errors.New("device keys do not match")
+	}
+	return k.Device.Validate()
+}
+
+type Request struct {
+	Device    Device
+	Signature []byte
+}
+
+func encoded(v any) []byte {
+	b, e := json.Marshal(v)
+	if e != nil {
+		panic(e)
+	}
+	return b
+}
+
+func (k Keys) Request() Request {
+	return Request{k.Device, ed25519.Sign(k.Signer(), encoded(k.Device))}
+}
+
+func (r Request) Validate() error {
+	if e := r.Device.Validate(); e != nil {
+		return e
+	}
+	if !ed25519.Verify(r.Device.Public(), encoded(r.Device), r.Signature) {
+		return errors.New("invalid enrollment request")
+	}
+	return nil
+}
+
+type Member struct {
+	Device
+	IP netip.Addr
+	// The signed enrollment version changes even when a removed device
+	// rejoins using its old keys, address and name.
+	Joined uint64 `json:",omitempty"`
+}
+
+type Roster struct {
+	Version   uint64
+	Members   []Member
+	Signature []byte
+}
+
+func (r Roster) Owner() string {
+	if len(r.Members) == 0 {
+		return ""
+	}
+	return r.Members[0].ID()
+}
+
+func (r Roster) Find(id string) (Member, bool) {
+	for _, m := range r.Members {
+		if m.ID() == id {
+			return m, true
+		}
+	}
+	return Member{}, false
+}
+
+func (r Roster) ByIP(ip netip.Addr) (Member, bool) {
+	for _, m := range r.Members {
+		if m.IP == ip {
+			return m, true
+		}
+	}
+	return Member{}, false
+}
+
+func (r Roster) body() []byte { r.Signature = nil; return encoded(r) }
+
+func (r Roster) Verify(owner string) error {
+	if r.Version == 0 || len(r.Members) < 1 || len(r.Members) > 254 || r.Owner() != owner || r.Members[0].IP != Subnet.Addr().Next() {
+		return errors.New("untrusted network or invalid version")
+	}
+	seen := map[string]bool{}
+	for _, m := range r.Members {
+		if e := m.Validate(); e != nil {
+			return e
+		}
+		if m.Joined > r.Version || !Subnet.Contains(m.IP) || m.IP == Subnet.Addr() || !Subnet.Contains(m.IP.Next()) {
+			return errors.New("invalid virtual address")
+		}
+		for _, v := range []string{"name/" + m.Name, "ip/" + m.IP.String(), "key/" + string(m.Public()), "wg/" + string(m.WireKey)} {
+			if seen[v] {
+				return fmt.Errorf("duplicate member field for %s", m.Name)
+			}
+			seen[v] = true
+		}
+	}
+	if !ed25519.Verify(r.Members[0].Public(), r.body(), r.Signature) {
+		return errors.New("invalid network signature")
+	}
+	return nil
+}
+
+func (r Roster) sign(k Keys) (Roster, error) {
+	r.Version++
+	r.Signature = ed25519.Sign(k.Signer(), r.body())
+	return r, r.Verify(k.Device.ID())
+}
+
+func Create(k Keys) (Roster, error) {
+	return (Roster{Members: []Member{{Device: k.Device, IP: Subnet.Addr().Next(), Joined: 1}}}).sign(k)
+}
+
+func (r Roster) Invite(k Keys, q Request) (Roster, error) {
+	if e := r.Verify(k.Device.ID()); e != nil {
+		return Roster{}, e
+	}
+	if e := q.Validate(); e != nil {
+		return Roster{}, e
+	}
+	ip := Subnet.Addr().Next()
+	for {
+		if _, ok := r.ByIP(ip); !ok {
+			break
+		}
+		ip = ip.Next()
+	}
+	r.Members = append(append([]Member{}, r.Members...), Member{Device: q.Device, IP: ip, Joined: r.Version + 1})
+	return r.sign(k)
+}
+
+func (r Roster) Remove(k Keys, name string) (Roster, error) {
+	if e := r.Verify(k.Device.ID()); e != nil {
+		return Roster{}, e
+	}
+	for i, m := range r.Members {
+		if i > 0 && m.Name == name {
+			r.Members = append(append([]Member{}, r.Members[:i]...), r.Members[i+1:]...)
+			return r.sign(k)
+		}
+	}
+	return Roster{}, errors.New("no removable member with that name")
+}
+
+func Read[T any](path string) (v T, err error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return v, err
+	}
+	err = json.Unmarshal(b, &v)
+	return
+}
+
+func Write(path string, v any) error {
+	b, e := json.MarshalIndent(v, "", "  ")
+	if e != nil {
+		return e
+	}
+	f, e := os.CreateTemp(filepath.Dir(path), ".norain-*")
+	if e != nil {
+		return e
+	}
+	defer os.Remove(f.Name())
+	_, e = f.Write(b)
+	if e == nil {
+		e = f.Sync()
+	}
+	ce := f.Close()
+	if e != nil {
+		return e
+	}
+	if ce != nil {
+		return ce
+	}
+	return os.Rename(f.Name(), path)
+}

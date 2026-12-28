@@ -1,0 +1,129 @@
+package main
+
+const version = "3.0.0"
+const intro = `Norain ` + version + `  |  私有组网 · 网络代理 · 文件互传
+
+用法  norain3 [-dir 配置目录] 命令 [子命令] [选项]
+帮助  norain3 -help   ·   norain3 help proxy   ·   norain3 file send -help
+
+  version           显示程序版本
+  desktop [-tun]    Windows 桌面，关闭窗口后留在托盘，再次启动可恢复
+  open              打开运行中的节点，退出管理窗口后独立节点继续运行
+  demo              在本机临时运行三个节点，测试虚拟 IP 通信
+  network           创建网络、申请加入、签发邀请和管理成员
+  up                前台运行节点，按 Ctrl+C 正常停止
+  start             无窗口后台运行节点，选项同 up，用 stop 停止
+  status [-json]    查看当前节点的路径、最近收包时间和流量
+  stop              正常停止当前目录的节点，释放网卡与临时路由
+  startup status    查看当前用户的 Windows 登录自启动状态
+  startup on|off    启用或关闭登录启动，使用普通权限打开桌面窗口
+  proxy             提供、选择、预览或停止代理出口
+  file              发送、接收和管理文件任务
+
+安装版使用安装时选定的配置目录，便携命令行默认使用当前目录下的 .norain。
+-dir 写在命令前。带空格的路径请加双引号。不要共享 .key 文件。
+控制运行中节点的命令在第二个终端执行，并使用同一配置目录。
+Windows 也可直接双击 Norain-Desktop.exe。Linux 使用命令行。`
+
+const networkHelp = `组网  ·  norain3 network 子命令
+
+  create  -name A -addr 192.168.1.10:40660    创建网络并输出建网者指纹
+  request -name B [-addr IP:端口]             生成本机身份及 B.request
+  invite  -file B.request -id <B的指纹>       建网者签发 network.nri
+  join    -file invite.nri -id <A的指纹>      导入收到的邀请
+  list                                        查看成员表版本及虚拟地址
+  id                                          查看本机设备名称和完整指纹
+  remove  -name B                             建网者撤销成员资格
+  leave                                       运行中申请退网，建网者须在线
+
+先在 A 建网、B 申请，再由 A 邀请、B 加入。只交换申请和签名邀请，
+通过独立渠道核对双方完整指纹。设备名用 1 至 32 位英文、数字、- 或 _。
+至少一台成员应能接收入站连接。虚拟网段固定为 10.66.0.0/24。`
+
+const upHelp = `运行  ·  norain3 up [选项]、norain3 start [选项] 或 norain3 desktop [选项]
+
+  -tun                 使用系统虚拟网卡，需管理员或相应网络管理权限
+  -tun-name 名称       指定虚拟网卡名，优先于桌面设置，默认 norain3
+  -listen IP:端口      本机控制监听地址，默认使用成员登记地址
+  -udp IP:端口         固定 ICE UDP 端口，默认动态选择
+  -public-ip IP        云主机一对一公网映射，配合 -listen 和 -udp
+  -stun IP:端口,...    启用 STUN 服务，至多四个地址，默认关闭
+  -relay IP:端口       为本网络成员提供 TURN 中继，默认关闭
+  -family 4|6          限制数据路径地址族，默认双栈
+  -ping 10.66.0.2      用户态持续测试对端，不能与 -tun 同用
+  -loopback            仅使用本机回环候选，供测试使用
+
+默认用户态可组网、提供出口和互传文件。仅启用 -tun 不会启用代理。
+示例  norain3 -dir ./office up -tun
+      norain3 up -ping 10.66.0.2`
+
+const proxyHelp = `代理  ·  norain3 proxy 子命令
+
+  provide -allow B,C [-name 名称] [-port 1080] [-iface 网卡] [-public tls.json]
+          注册出口，仅授权指定成员。外部 TLS 入口默认关闭
+          -allow "*" 授权整个网络，包含以后新签名加入的成员
+  list    查看出口状态、可用网卡、当前策略和判定统计
+  measure 测试各授权出口的 HTTPS 可达性、首字节延迟和样本吞吐
+          测试地址为 speed.cloudflare.com 和 www.apple.com
+  use     -exit A -iface 网卡 [-mode 模式] [-rules 文件] [-capture CIDR,...]
+          -exit auto 或省略出口时测速择优，失败时重选，不回退直连
+          需要本机以 -tun 运行。默认接管双栈，可指定网段缩小范围
+          Windows 可加 -pause-system-proxy 暂停手动系统代理，正常停用时恢复
+  explain -target 域名或IP [-ip 已知解析地址] [-rules 文件]
+          离线预览自动分流，不连接目标，不需要启动节点
+  stop    停止使用出口并恢复路由，保留组网
+  rules -rules 文件  在线更新增强自动分流规则，空文件清空，已有连接保持不变
+  withdraw                      注销本机提供的出口
+  export  -exit A -out node.yaml 导出本机网内配置，文件含凭据
+  issue   -label phone           签发本机公网 TLS 订阅
+  revoke  -label phone           撤销下载和新建连接权限
+
+  auto      自动分流，国内域名与 IP 直连，其他走出口，支持优先规则
+  enhanced  增强自动分流，先匹配 DIRECT 或 PROXY，未命中走自动分流
+  global    全局代理，命令行省略 -mode 时使用此模式
+  include   指定代理，其余直连，规则文件省略 MATCH
+  exclude   指定直连，其余走出口，规则文件省略 MATCH
+  custom    自定义，最后一条必须是 MATCH,动作
+
+规则按首条匹配。支持 DOMAIN、DOMAIN-SUFFIX、IP-CIDR、IP-CIDR6。
+虚拟网络和组网连接始终直连。PROXY 指代所选出口，指定设备名时固定使用该出口。
+增强模式只接受 DIRECT 和 PROXY，其他规则模式还支持 REJECT、授权设备名。
+示例  norain3 proxy explain -target www.baidu.com
+      norain3 proxy provide -name Home -allow B -iface eth0
+      norain3 proxy use -exit A -iface WLAN -mode auto
+      norain3 proxy use -exit A -iface WLAN -mode enhanced -rules rules.txt
+      norain3 proxy stop`
+
+const fileHelp = `文件  ·  norain3 file 子命令
+
+  send   -to B 文件或目录...    发送多项，等待对方确认
+  list                          查看任务 ID、状态、进度和校验值
+  show   任务ID                 查看单个任务、完整清单和 SHA-256
+  accept 任务ID 保存目录        确认接收，创建独立的任务子目录
+  reject 任务ID                 拒绝尚未接受的文件
+  pause  任务ID                 暂停传输
+  resume 任务ID                 从已确认的位置继续
+  cancel 任务ID                 取消未完成的任务
+
+示例  norain3 file send -to B "./报告.pdf" "./照片"
+      norain3 file accept <任务ID> "./收到的文件"
+双方都需在线完成传输，无需开启代理。保存位置需支持硬链接。`
+
+const usage = intro + "\n\n" + networkHelp + "\n\n" + upHelp + "\n\n" + proxyHelp + "\n\n" + fileHelp
+
+func helpFor(topic string) string {
+	switch topic {
+	case "network":
+		return networkHelp
+	case "up", "start", "desktop", "open", "status":
+		return upHelp
+	case "proxy":
+		return proxyHelp
+	case "file":
+		return fileHelp
+	case "startup", "stop":
+		return intro
+	default:
+		return usage
+	}
+}

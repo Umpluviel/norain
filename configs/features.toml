@@ -1,5 +1,0 @@
-[network]
-locators = ["s1.example.org"]
-[features]
-mesh = true
-transfer = true

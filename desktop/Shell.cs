@@ -1,0 +1,231 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+
+namespace Norain {
+    internal static class Program {
+        [STAThread] static void Main(string[] args) {
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Application.ThreadException+=(s,e)=>MessageBox.Show(e.Exception.Message,"Norain");
+            try {
+                bool restart;
+                using(var host=new Host(args)) using(var session=new DesktopSession(host.Folder)){
+                    if(!session.First)return;
+                    using(var form=new Shell(host)){
+                        form.Load+=(s,e)=>session.Listen(form);
+                        Application.Run(form);restart=form.RequestTun;
+                    }
+                }
+                if(restart){
+                    var next=args.Where(x=>x!="-tun").Concat(new[]{"-tun"}).Select(Host.Arg);
+                    try{System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Application.ExecutablePath,string.Join(" ",next)){UseShellExecute=true,Verb="runas"});}
+                    catch(System.ComponentModel.Win32Exception){System.Diagnostics.Process.Start(Application.ExecutablePath,string.Join(" ",args.Select(Host.Arg)));}
+                }
+            }
+            catch(Exception e){MessageBox.Show(e.Message,"Norain",MessageBoxButtons.OK,MessageBoxIcon.Warning);}
+        }
+    }
+    sealed class Card : Panel {
+        public Card(){DoubleBuffered=true;BackColor=Color.White;ResizeRedraw=true;}
+        protected override void OnPaint(PaintEventArgs e){
+            base.OnPaint(e);
+            using(var p=new Pen(Color.FromArgb(219,229,228))) e.Graphics.DrawRectangle(p,0,0,Width-1,Height-1);
+        }
+    }
+    sealed partial class Shell : Form {
+        static readonly Color Ink=Color.FromArgb(21,49,55), Pale=Color.FromArgb(239,246,244),
+          Muted=Color.FromArgb(82,111,115), Accent=Color.FromArgb(13,114,96),
+          Navy=Color.FromArgb(19,52,58), Mint=Color.FromArgb(117,232,191), Red=Color.FromArgb(166,59,45);
+        static Font Face(float px,bool bold=false){return new Font("Microsoft YaHei UI",px,bold?FontStyle.Bold:FontStyle.Regular,GraphicsUnit.Pixel);}
+        static readonly Color Sea=Color.FromArgb(18,59,63);
+        readonly Host host;
+        CheckBox login;
+        public bool RequestTun;
+        void RestartTun(){
+            if(host.Attach||!Ask("将停止当前节点，并请求管理员权限重新启动系统网卡。现有连接将中断，启动后仍需手动启用代理。是否继续？"))return;
+            RequestTun=true;Close();
+        }
+        readonly Timer timer=new Timer{Interval=1700};
+        readonly Panel[] pages=new Panel[3];
+        readonly Button[] nav=new Button[3];
+        readonly string[] tabs={"虚拟组网","网络代理","文件互传"};
+        readonly string[] icons={"\uE968","\uE774","\uE8B7"};
+        Label title,chip,health,message;
+        Snapshot state;
+        bool refreshing,closing,busy;
+        DateTime clearAt;
+        const AnchorStyles Wide=AnchorStyles.Left|AnchorStyles.Right|AnchorStyles.Top;
+        const AnchorStyles RightTop=AnchorStyles.Top|AnchorStyles.Right;
+        static T Add<T>(Control p,T c,int x,int y,int w,int h) where T:Control {
+            c.SetBounds(x,y,w,h);p.Controls.Add(c);return c;
+        }
+        static Label Txt(Control p,string text,int x,int y,int w,int height=25,float px=14,bool bold=false,Color? color=null){
+            return Add(p,new Label{Text=text,AutoEllipsis=true,TextAlign=ContentAlignment.MiddleLeft,ForeColor=color??Ink,Font=Face(px,bold),UseMnemonic=false,BackColor=Color.Transparent},x,y,w,height);
+        }
+        static Button Btn(Control p,string label,int x,int y,int w,Action click,bool main=false,int h=36) {
+            var b=Add(p,new Button{Text=label,BackColor=main?Accent:Pale,ForeColor=main?Color.White:Accent,Cursor=Cursors.Hand,
+                FlatStyle=FlatStyle.Flat,Font=Face(14,true),UseMnemonic=false},x,y,w,h);
+            b.FlatAppearance.BorderSize=0;
+            if(main)b.EnabledChanged+=(s,e)=>b.BackColor=b.Enabled?Accent:Color.FromArgb(213,229,225);
+            b.Click+=(s,e)=>click();return b;
+        }
+        static TextBox Input(Control p,int x,int y,int w,int h=31,bool multi=false){
+            var v=Add(p,new TextBox{Multiline=multi,AutoSize=false,BorderStyle=BorderStyle.FixedSingle,Font=Face(15),ForeColor=Ink,ScrollBars=multi?ScrollBars.Vertical:ScrollBars.None},x,y,w,h);
+            v.Height=h;return v;
+        }
+        static ComboBox Pick(Control p,int x,int y,int w){
+            var list=Add(p,new ComboBox{DropDownStyle=ComboBoxStyle.DropDownList,Font=Face(15),ForeColor=Ink,IntegralHeight=false,DropDownHeight=210,DrawMode=DrawMode.OwnerDrawFixed,ItemHeight=24},x,y,w,34);
+            list.DrawItem+=(sender,e)=>{
+                e.DrawBackground();
+                if(e.Index<0||e.Index>=list.Items.Count)return;
+                var rect=e.Bounds;rect.Inflate(-3,0);
+                TextRenderer.DrawText(e.Graphics,list.Items[e.Index].ToString(),list.Font,rect,e.ForeColor,TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis|TextFormatFlags.NoPrefix|TextFormatFlags.SingleLine);
+                e.DrawFocusRectangle();
+            };
+            return list;
+        }
+        static Card Box(Control p,int x,int y,int w,int h,string caption){
+            var c=Add(p,new Card(),x,y,w,h);
+            if(caption!="")Txt(c,caption,22,14,w-44,32,18,true);
+            return c;
+        }
+        static ListView Grid(Control p,int x,int y,int w,int h,params string[] headings){
+            var v=Add(p,new ListView{View=View.Details,FullRowSelect=true,HideSelection=false,MultiSelect=false,HeaderStyle=ColumnHeaderStyle.Nonclickable,
+              Font=Face(14),ForeColor=Ink,BorderStyle=BorderStyle.None,SmallImageList=new ImageList{ImageSize=new Size(1,35)}},x,y,w,h);
+            foreach(var t in headings){var a=t.Split('|');v.Columns.Add(a[0],int.Parse(a[1]));}
+            return v;
+        }
+        static void Sync(ComboBox c,string[] items,string preferred=null){
+            if(c.DroppedDown || c.Items.Cast<object>().Select(o=>o.ToString()).SequenceEqual(items))return;
+            string was=preferred??c.Text;
+            c.BeginUpdate();c.Items.Clear();c.Items.AddRange(items);
+            c.SelectedIndex=items.Length==0?-1:Math.Max(0,Array.IndexOf(items,was));c.EndUpdate();
+        }
+        static string SizeText(long x){
+            int unit=0;double n=x;
+            while(n>=1024&&unit<4){unit++;n/=1024;}
+            return n.ToString(unit==0?"0":"0.#")+" "+new[]{"B","KiB","MiB","GiB","TiB"}[unit];
+        }
+        static void Rows(ListView v,ListViewItem[] rows){
+            string key=v.SelectedItems.Count>0?v.SelectedItems[0].Name:null;
+            bool same=rows.Length==v.Items.Count;
+            for(int i=0;same&&i<rows.Length;i++) same=rows[i].Name==v.Items[i].Name;
+            v.BeginUpdate();
+            if(!same){v.Items.Clear();v.Items.AddRange(rows);}
+            else for(int i=0;i<rows.Length;i++){
+                for(int j=0;j<rows[i].SubItems.Count;j++)if(v.Items[i].SubItems[j].Text!=rows[i].SubItems[j].Text)
+                     v.Items[i].SubItems[j].Text=rows[i].SubItems[j].Text;
+            }
+            if(!same && key!=null && v.Items.ContainsKey(key)) v.Items[key].Selected=true;
+            v.EndUpdate();
+        }
+        Form Dialog(string name,int w,int h){
+            var d=new Form{Text=name,ClientSize=new Size(w,h),Font=Face(14),ForeColor=Ink,Icon=Icon,BackColor=Color.White,AutoScaleMode=AutoScaleMode.None,
+              ShowInTaskbar=false,StartPosition=FormStartPosition.CenterParent,MaximizeBox=false,MinimizeBox=false,FormBorderStyle=FormBorderStyle.FixedDialog};
+            d.Load+=(s,e)=>SizeDialog(d,w,h);
+            return d;
+        }
+        bool Ask(string text){return MessageBox.Show(this,text,"Norain",MessageBoxButtons.OKCancel,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)==DialogResult.OK;}
+        void ShowText(string titleText,string text){
+            using(var d=Dialog(titleText,570,295)){
+                var t=Input(d,22,20,526,193,true);t.ReadOnly=true;t.BackColor=Pale;t.Text=text.Replace("\r\n","\n").Replace("\n","\r\n");
+                t.Select(0,0);
+                Btn(d,"复制",336,236,100,()=>Clipboard.SetText(text));
+                Btn(d,"关闭",448,236,100,()=>d.Close(),true);d.ShowDialog(this);
+            }
+        }
+        void Note(string s,bool error=false){
+            message.ForeColor=error?Red:Accent;message.Text=s;clearAt=DateTime.Now.AddSeconds(7);
+        }
+        async void Act(object request,Action<Reply> done=null){
+            if(busy){Note("请等待当前操作完成");return;}
+            busy=true;
+            try{
+                var r=await host.Request(request);
+                if(closing)return;
+                if(done!=null)done(r);
+                else Note("操作已完成");
+            }catch(Exception e){
+                if(!closing)MessageBox.Show(this,e.Message,"Norain",MessageBoxButtons.OK,MessageBoxIcon.Warning);
+            }finally{busy=false;}
+            if(!closing)await RefreshState();
+        }
+        void Tab(int n){
+            title.Text=tabs[n];
+            for(int i=0;i<3;i++){
+                pages[i].Visible=n==i;
+                nav[i].ForeColor=n==i?Mint:Color.FromArgb(199,222,219);
+                nav[i].BackColor=n==i?Color.FromArgb(32,80,82):Navy;
+            }
+        }
+        public Shell(Host h){
+            host=h;Text="Norain 3.0";Name="Norain";Font=Face(14);AutoScaleMode=AutoScaleMode.None;
+            StartPosition=FormStartPosition.CenterScreen;BackColor=Color.FromArgb(244,248,247);
+            ClientSize=new Size(1120,740);
+            Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+            rail=Add(this,new Panel{BackColor=Navy},0,0,204,740);
+            Add(rail,new PictureBox{Image=Icon.ToBitmap(),SizeMode=PictureBoxSizeMode.Zoom},24,32,35,35);
+            Txt(rail,"Norain",69,25,130,46,26,true,Color.White);
+            Txt(rail,"私有网络",26,104,150,22,12,false,Color.FromArgb(144,179,181));
+            for(int i=0;i<3;i++){
+                int j=i;
+                var b=nav[i]=Btn(rail,"          "+tabs[i],14,138+i*57,176,()=>Tab(j),false,48);
+                b.TextAlign=ContentAlignment.MiddleLeft;b.Font=Face(15,true);b.FlatAppearance.MouseOverBackColor=Color.FromArgb(38,85,89);
+                b.Paint+=(s,e)=>{using(var f=new Font("Segoe MDL2 Assets",Px(18),GraphicsUnit.Pixel))
+                    TextRenderer.DrawText(e.Graphics,icons[j],f,new Point(Px(13),Px(14)),b.ForeColor);};
+                var p=pages[i]=Add(this,new Panel{AutoScroll=true},232,94,860,590);
+                p.Anchor=Wide|AnchorStyles.Bottom;
+            }
+            login=Add(rail,new CheckBox{Text="登录时自动启动",ForeColor=Color.White,Enabled=false,AutoCheck=false,Cursor=Cursors.Hand},25,588,168,36);
+            login.Anchor=AnchorStyles.Left|AnchorStyles.Bottom;
+            login.Click+=(s,e)=>Act(new{Action="startup",Name=login.Checked?"off":"on"},r=>{
+                login.Checked=r.Message=="on";Note(login.Checked?"登录自启动已开启，下次登录时以普通用户启动":"已关闭自启动");
+            });
+            health=Txt(rail,"正在启动",25,646,160,29,14,true,Mint);
+            health.Anchor=AnchorStyles.Left|AnchorStyles.Bottom;
+            Txt(rail,"3.0.0   /   正式版",25,676,165,26,12,false,Color.FromArgb(159,191,192)).Anchor=health.Anchor;
+            title=Txt(this,tabs[0],232,20,285,56,26,true);
+            chip=Txt(this,"连接中",738,28,350,40,14,true,Accent);chip.TextAlign=ContentAlignment.MiddleRight;chip.Anchor=RightTop;
+            message=Txt(this,"",232,692,858,32,13,false,Muted);message.Anchor=AnchorStyles.Bottom|AnchorStyles.Left|AnchorStyles.Right;
+            NetworkPage();ProxyPage();FilesPage();Tab(0);
+            SetUpTray();
+            timer.Tick+=async(s,e)=>await RefreshState();
+            Shown+=async(s,e)=>{
+                try{
+                    var view=await host.Start();if(closing)return;
+                    for(int i=0;i<3;i++){tabs[i]=view.Pages[i];nav[i].Text="          "+tabs[i];}
+                    for(int i=0;i<mode.Items.Count;i++)mode.Items[i]=view.Modes[i];
+                    try{login.Checked=(await host.Request(new{Action="startup",Name="status"})).Message=="on";login.Enabled=true;}
+                    catch(Exception err){Note(err.Message,true);}
+                    await RefreshState();timer.Start();
+#if UITEST
+                    await CapturePages();
+#endif
+                }catch(Exception ex){if(!closing){MessageBox.Show(this,ex.Message,"Norain");Quit();}}
+            };
+        }
+        async Task RefreshState(){
+            if(refreshing||closing)return;
+            refreshing=true;
+            try{
+                var result=await host.Request(new{Action="state"});
+                if(closing)return;
+                state=result.State;
+                if(state!=null)state.Normalize();
+                health.Text=state==null?"●   等待入网":"●   节点运行中";
+                chip.Text=state==null?"尚未加入网络":state.Badge;
+                UpdateNetwork();UpdateProxy();UpdateFiles();UpdateTray();
+                if(clearAt<DateTime.Now)message.Text="";
+            }catch(Exception ex){if(!closing){health.Text="●   已断开";Note(ex.Message,true);if(host.Ended){
+                if(state==null&&ex.Message!="本机节点已结束")MessageBox.Show(this,ex.Message,"Norain 启动失败");
+                Quit();
+            }}}
+            finally{refreshing=false;}
+        }
+    }
+}
