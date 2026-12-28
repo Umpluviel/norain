@@ -42,19 +42,21 @@ type Config struct {
 	Tickets         map[string]Ticket
 }
 type Provider struct {
-	ctx        context.Context
-	t          *tunnel.Tunnel
-	me         identity.Member
-	roster     identity.Roster
-	file       string
-	mu         sync.RWMutex
-	cfg        Config
-	stop       context.CancelFunc
-	listeners  []net.Listener
-	testDial   DialFunc
-	capture    string
-	captureDNS []netip.Addr
-	forward    *net.Resolver
+	ctx           context.Context
+	t             *tunnel.Tunnel
+	me            identity.Member
+	roster        identity.Roster
+	file          string
+	mu            sync.RWMutex
+	cfg           Config
+	stop          context.CancelFunc
+	listeners     []net.Listener
+	testDial      DialFunc
+	capture       string
+	captureDNS    []netip.Addr
+	forward       *net.Resolver
+	firewall      meshFirewall
+	firewallError string
 }
 
 func NewProvider(ctx context.Context, t *tunnel.Tunnel, r identity.Roster, dir string) (*Provider, error) {
@@ -62,6 +64,7 @@ func NewProvider(ctx context.Context, t *tunnel.Tunnel, r identity.Roster, dir s
 	p := &Provider{ctx: ctx, t: t, me: me, roster: r, file: filepath.Join(dir, "provider.key")}
 	cfg, e := identity.Read[Config](p.file)
 	if os.IsNotExist(e) {
+		p.syncFirewall(false)
 		return p, nil
 	}
 	if e != nil {
@@ -77,6 +80,7 @@ func NewProvider(ctx context.Context, t *tunnel.Tunnel, r identity.Roster, dir s
 			return nil, e
 		}
 	}
+	p.syncFirewall(false)
 	return p, nil
 }
 
@@ -128,7 +132,7 @@ func (p *Provider) Config() Config {
 	}
 	return c
 }
-func (p *Provider) Close() { p.mu.Lock(); defer p.mu.Unlock(); p.close() }
+func (p *Provider) Close() { p.mu.Lock(); defer p.mu.Unlock(); p.close(); p.syncFirewall(true) }
 func (p *Provider) close() {
 	if p.stop != nil {
 		p.stop()
@@ -223,6 +227,9 @@ func (p *Provider) Configure(port uint16, name, iface string, ids []string, pub 
 	}
 	if e == nil {
 		e = identity.Write(p.file, next)
+		if e == nil {
+			p.syncFirewall(false)
+		}
 	}
 	if e != nil {
 		p.close()

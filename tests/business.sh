@@ -81,6 +81,11 @@ for _ in {1..15}; do
   if ctl B proxy list | jq -e '.Exits[0].State=="ready"' >/dev/null; then break; fi
   sleep 1
 done
+if command -v iptables >/dev/null; then
+  ns B iptables -C INPUT -i norain3 -s 10.66.0.1 -d 10.66.0.2 -p tcp --dport 40663 -m comment --comment norain3:norain3 -j ACCEPT
+  ns B iptables -C INPUT -i norain3 -s 10.66.0.1 -d 10.66.0.2 -p tcp --dport 1080 -m comment --comment norain3:norain3 -j ACCEPT
+  ns B iptables -A INPUT -i norain3 -m conntrack --ctstate NEW -j DROP
+fi
 ctl B proxy export -exit A -out "$work/internal.json"
 jq -e '(.proxies|length)==1 and .proxies[0].udp and .proxies[0].server=="10.66.0.1"' "$work/internal.json"
 url=$(ctl A proxy issue -label test)
@@ -139,6 +144,11 @@ ctl B proxy stop
 test "$(cross_fetch A)" = 192.0.2.2
 ctl A proxy stop
 ctl B proxy withdraw
+if command -v iptables >/dev/null; then
+  if ns B iptables -S INPUT | grep 'norain3:norain3' | grep -Eq 'dport 1080|-p udp'; then echo 'exit firewall leak';exit 1;fi
+  ns B iptables -D INPUT -i norain3 -m conntrack --ctstate NEW -j DROP
+  echo "Scoped firewall with inbound default deny and exit cleanup OK"
+fi
 echo "Mutual exit TCP and UDP, both startup orders, independent stop and withdraw OK"
 echo "single-node TLS subscription and revocation OK"
 fetch() { ns B curl --noproxy '*' -fsS --max-time 5 "http://$1:8000/"; }

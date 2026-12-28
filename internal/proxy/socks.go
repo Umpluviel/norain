@@ -279,6 +279,18 @@ func (srv *Server) associate(ctx context.Context, c net.Conn, ip netip.Addr) {
 		return
 	}
 	defer relay.Close()
+	addr, err := netip.ParseAddrPort(relay.LocalAddr().String())
+	if err != nil {
+		reply(c, 1, "0.0.0.0:0")
+		return
+	}
+	remove, err := allowRelay(srv.Tunnel, ip, addr.Port())
+	if err != nil {
+		log.Printf("UDP firewall: %v", err)
+		reply(c, 1, "0.0.0.0:0")
+		return
+	}
+	defer remove()
 	if reply(c, 0, relay.LocalAddr().String()) != nil {
 		return
 	}

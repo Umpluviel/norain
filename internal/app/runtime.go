@@ -37,6 +37,7 @@ type ExitView struct {
 	Checked                          time.Time
 }
 type Snapshot struct {
+	FirewallError                                                       string
 	SelectedExit, SelectionReason, PhysicalInterface                    string
 	AutomaticExit                                                       bool
 	BypassError                                                         string
@@ -319,6 +320,7 @@ func (a *Runtime) state() Snapshot {
 		s.ProxyStats = a.engine.Stats()
 	}
 	s.SystemProxyPaused = a.restoreProxy != nil
+	s.FirewallError = a.provider.FirewallError()
 	s.BypassError = a.bypassError
 	s.Family = a.family
 	s.WholeNetwork = cfg.WholeNetwork
