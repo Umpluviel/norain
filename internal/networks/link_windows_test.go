@@ -38,8 +38,20 @@ func TestRejectNetworkJunctions(t *testing.T) {
 			}
 			defer os.Remove(link)
 			if level == "direct-alias" {
-				if parent, child := Parent(link); !child || parent != base {
-					t.Fatalf("direct -dir bypassed login guard: %q %t", parent, child)
+				parent, child := Parent(link)
+				if !child {
+					t.Fatalf("direct -dir bypassed login guard: %q", link)
+				}
+				// An alias opened through a junction returns a canonical name.
+				// TEMP can point to the same directory by short name or another
+				// case spelling. Check the actual directory, including its volume.
+				want, err := os.Stat(base)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := os.Stat(parent)
+				if err != nil || !os.SameFile(want, got) {
+					t.Fatalf("unexpected parent: got %q, want %q (stat error: %v)", parent, base, err)
 				}
 				return
 			}
