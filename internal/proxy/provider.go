@@ -1,11 +1,14 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
@@ -22,6 +25,7 @@ import (
 
 	"norain.local/norain/internal/identity"
 	"norain.local/norain/internal/network/tunnel"
+	"norain.local/norain/internal/resourceguard"
 )
 
 type Public struct {
@@ -51,24 +55,114 @@ type Provider struct {
 	cfg           Config
 	stop          context.CancelFunc
 	listeners     []net.Listener
+	virtual       *virtualListener
 	testDial      DialFunc
 	capture       string
 	captureDNS    []netip.Addr
 	forward       *net.Resolver
+	unbound       userForwarder
 	firewall      meshFirewall
 	firewallError string
+}
+
+// ValidateProvider checks saved grants against an already verified roster.
+// Unlike startup, it never prunes, creates credentials or opens listeners.
+func ValidateProvider(dir string, r identity.Roster) error {
+	_, err := readProvider(filepath.Join(dir, "provider.key"), r)
+	return err
+}
+
+func readProvider(path string, r identity.Roster) (Config, error) {
+	info, e := os.Lstat(path)
+	if os.IsNotExist(e) {
+		return Config{}, nil
+	}
+	if e != nil || !info.Mode().IsRegular() {
+		return Config{}, errors.New("无法安全读取 provider.key，请检查文件和权限")
+	}
+	raw, e := identity.ReadFile(path)
+	if e != nil {
+		return Config{}, errors.New("无法读取 provider.key")
+	}
+	// 3.0.0 and 3.0.1 write every field, including empty values. A lossy
+	// round trip could silently drop a newer restriction on the next prune.
+	// Ignore whitespace, key order and escapes, but keep exact uint64 values.
+	var cfg Config
+	reorder := jsontext.ReorderRawObjects(true)
+	input := jsontext.Value(raw)
+	if input.Format(reorder) != nil || json.Unmarshal(input, &cfg) != nil {
+		return Config{}, errors.New("provider.key 内容损坏或存在重复字段")
+	}
+	out, e := json.Marshal(cfg)
+	encoded := jsontext.Value(out)
+	if e != nil || encoded.Format(reorder) != nil || !bytes.Equal(input, encoded) {
+		return Config{}, errors.New("provider.key 字段不完整或此版本无法无损读取")
+	}
+	if e = cfg.validate(r); e != nil {
+		return Config{}, e
+	}
+	return cfg, nil
+}
+
+func (c Config) validate(r identity.Roster) error {
+	if c.Version > r.Version {
+		return errors.New("provider.key 授权版本高于本地成员表，请先恢复最新的签名成员表")
+	}
+	if c.Port == 0 {
+		if c.Version != 0 || c.WholeNetwork || len(c.Members)+len(c.Tickets) != 0 || c.Public != (Public{}) || c.Interface != "" || c.Name != "" {
+			return errors.New("provider.key 已停用但仍含出口设置")
+		}
+		return nil
+	}
+	if c.Port == 40663 {
+		return errors.New("端口已用于成员服务")
+	}
+	if c.Version == 0 || c.Name == "" || len(c.Name) > 80 || strings.ContainsAny(c.Name, ",\r\n") {
+		return errors.New("provider.key 出口版本或名称无效")
+	}
+	if !c.WholeNetwork && len(c.Members) == 0 && c.Public.Host == "" {
+		return errors.New("请授权至少一名成员")
+	}
+	validGrant := func(g Grant) bool {
+		return len(g.User) > 0 && len(g.User) <= 255 && len(g.Password) > 0 && len(g.Password) <= 255
+	}
+	for id, g := range c.Members {
+		// Removed members are expected until startup prunes their grants.
+		if len(id) != 64 || id != strings.ToLower(id) || !validGrant(g) {
+			return errors.New("provider.key 成员授权无效")
+		}
+		if _, err := hex.DecodeString(id); err != nil {
+			return errors.New("provider.key 成员授权无效")
+		}
+	}
+	if c.Public.Host == "" {
+		if c.Public != (Public{}) || len(c.Tickets) != 0 {
+			return errors.New("provider.key 公网入口设置不完整")
+		}
+		return nil
+	}
+	if _, err := c.Public.bindIP(); err != nil {
+		return err
+	}
+	tokens, users := map[string]bool{}, map[string]bool{}
+	for label, t := range c.Tickets {
+		if label == "" || label != t.Label || t.Token == "" || tokens[t.Token] || users[t.Grant.User] || !validGrant(t.Grant) {
+			return errors.New("provider.key 订阅授权无效或重复")
+		}
+		tokens[t.Token], users[t.Grant.User] = true, true
+	}
+	return nil
 }
 
 func NewProvider(ctx context.Context, t *tunnel.Tunnel, r identity.Roster, dir string) (*Provider, error) {
 	me, _ := r.ByIP(t.IP)
 	p := &Provider{ctx: ctx, t: t, me: me, roster: r, file: filepath.Join(dir, "provider.key")}
-	cfg, e := identity.Read[Config](p.file)
-	if os.IsNotExist(e) {
-		p.syncFirewall(false)
-		return p, nil
-	}
+	cfg, e := readProvider(p.file, r)
 	if e != nil {
 		return nil, e
+	}
+	if cfg.Tickets == nil && cfg.Public.Host != "" {
+		cfg.Tickets = map[string]Ticket{}
 	}
 	if cfg.Port != 0 && cfg.prune(me, r) {
 		if e = identity.Write(p.file, cfg); e != nil {
@@ -132,7 +226,13 @@ func (p *Provider) Config() Config {
 	}
 	return c
 }
-func (p *Provider) Close() { p.mu.Lock(); defer p.mu.Unlock(); p.close(); p.syncFirewall(true) }
+func (p *Provider) Close() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.close()
+	p.releaseVirtual()
+	p.syncFirewall(true)
+}
 func (p *Provider) close() {
 	if p.stop != nil {
 		p.stop()
@@ -142,6 +242,7 @@ func (p *Provider) close() {
 		l.Close()
 	}
 	p.listeners = nil
+	p.pauseVirtual()
 	p.cfg = Config{}
 }
 func (p *Provider) authorize(ip netip.Addr, user string, public bool) (Grant, bool) {
@@ -178,9 +279,6 @@ func (p *Provider) Configure(port uint16, name, iface string, ids []string, pub 
 	old := p.cfg
 	next := Config{}
 	if port != 0 {
-		if port == 40663 {
-			return errors.New("端口已用于成员服务")
-		}
 		if iface != "" {
 			if _, e := net.InterfaceByName(iface); e != nil || strings.EqualFold(iface, p.t.Name) {
 				return errors.New("无效的出口网卡")
@@ -188,9 +286,6 @@ func (p *Provider) Configure(port uint16, name, iface string, ids []string, pub 
 		}
 		if name == "" {
 			name = p.me.Name
-		}
-		if len(name) > 80 || strings.ContainsAny(name, ",\r\n") {
-			return errors.New("invalid name")
 		}
 		next = Config{Version: p.roster.Version, Port: port, Interface: iface, Name: name, Members: map[string]Grant{}, Tickets: map[string]Ticket{}, Public: pub}
 		if pub.Host != "" && pub == old.Public {
@@ -216,9 +311,9 @@ func (p *Provider) Configure(port uint16, name, iface string, ids []string, pub 
 			}
 			next.Members[id] = g
 		}
-		if !next.WholeNetwork && len(ids) == 0 && pub.Host == "" {
-			return errors.New("请授权至少一名成员")
-		}
+	}
+	if err := next.validate(p.roster); err != nil {
+		return err
 	}
 	p.close()
 	var e error
@@ -246,8 +341,18 @@ func (p *Provider) Configure(port uint16, name, iface string, ids []string, pub 
 func (p *Provider) SetCapture(iface string, dns []netip.Addr) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if iface != "" && p.capture == "" {
+		p.unbound.closeAll()
+	}
 	p.capture, p.captureDNS = iface, slices.Clone(dns)
 	p.forward = p.forwardResolver(p.cfg.Interface)
+}
+
+func (p *Provider) localFlow(iface string, c net.Conn, err error) (net.Conn, error) {
+	if err != nil || iface != "" {
+		return c, err
+	}
+	return p.unbound.remember(linkID{}, c), nil
 }
 
 func (p *Provider) forwardResolver(iface string) *net.Resolver {
@@ -272,7 +377,8 @@ func (p *Provider) forwardDial(iface string, excluded []netip.Addr) DialFunc {
 		p.mu.RLock()
 		if p.capture == "" {
 			defer p.mu.RUnlock()
-			return Egress(iface, excluded)(ctx, proto, target)
+			c, err := Egress(iface, excluded)(ctx, proto, target)
+			return p.localFlow(iface, c, err)
 		}
 		dev, resolver := p.capture, p.forward
 		p.mu.RUnlock()
@@ -284,15 +390,26 @@ func (p *Provider) forwardDial(iface string, excluded []netip.Addr) DialFunc {
 }
 
 func (p *Provider) start(c Config) error {
-	l, e := p.t.ListenTCP(c.Port)
-	if e != nil {
-		return e
+	var l net.Listener
+	var e error
+	if p.t.Net == nil {
+		l, e = p.t.ListenTCP(c.Port)
+		if e != nil {
+			return e
+		}
+		p.listeners = []net.Listener{l}
 	}
-	p.listeners = []net.Listener{l}
 	ctx, cancel := context.WithCancel(p.ctx)
 	p.stop = cancel
 	p.cfg = c
 	p.forward = p.forwardResolver(c.Interface)
+	var shared *userForwarder
+	if p.t.Net != nil {
+		shared = &userForwarder{
+			capture: resourceguard.CaptureInterface, device: forwardingDevice,
+			dns: interfaceDNS, configured: c.Interface,
+		}
+	}
 	excluded := []netip.Addr{}
 	for _, m := range p.roster.Members {
 		if a, e := netip.ParseAddrPort(m.Address); e == nil {
@@ -300,7 +417,12 @@ func (p *Provider) start(c Config) error {
 		}
 	}
 	if c.Public.Host != "" {
-		ips, e := p.forward.LookupNetIP(ctx, "ip", c.Public.Host)
+		var ips []netip.Addr
+		if shared != nil {
+			ips, e = shared.lookup(ctx, c.Public.Host)
+		} else {
+			ips, e = p.forward.LookupNetIP(ctx, "ip", c.Public.Host)
+		}
 		if e != nil {
 			p.close()
 			return e
@@ -308,6 +430,9 @@ func (p *Provider) start(c Config) error {
 		excluded = append(excluded, ips...)
 	}
 	dial := p.forwardDial(c.Interface, excluded)
+	if shared != nil {
+		dial = shared.dial(excluded)
+	}
 	if p.testDial != nil {
 		dial = p.testDial
 	}
@@ -318,16 +443,34 @@ func (p *Provider) start(c Config) error {
 			return e
 		}
 	}
-	go srv.Serve(ctx, l, false)
+	if p.t.Net != nil {
+		if e = p.serveVirtual(ctx, c.Port, srv); e != nil {
+			p.close()
+			return e
+		}
+	} else {
+		go srv.Serve(ctx, l, false)
+	}
 	return nil
 }
-func (p *Provider) startPublic(ctx context.Context, c Public, srv *Server) error {
+func (c Public) bindIP() (netip.Addr, error) {
 	if c.Port == 0 || c.HTTPS == 0 || c.HTTPS == c.Port {
-		return errors.New("需要两个不同的 TLS 端口")
+		return netip.Addr{}, errors.New("需要两个不同的 TLS 端口")
 	}
 	ip, e := netip.ParseAddr(c.Bind)
-	if e != nil || !ip.IsGlobalUnicast() || identity.Subnet.Contains(ip) {
-		return errors.New("请指定物理网卡的监听地址")
+	if e != nil || !ip.IsGlobalUnicast() || identity.Subnet.Contains(ip.Unmap()) {
+		return netip.Addr{}, errors.New("请指定物理网卡的监听地址")
+	}
+	if c.Cert == "" || c.Key == "" {
+		return netip.Addr{}, errors.New("请指定公网入口的 TLS 证书和密钥")
+	}
+	return ip, nil
+}
+
+func (p *Provider) startPublic(ctx context.Context, c Public, srv *Server) error {
+	ip, e := c.bindIP()
+	if e != nil {
+		return e
 	}
 	cert, e := tls.LoadX509KeyPair(c.Cert, c.Key)
 	if e != nil {

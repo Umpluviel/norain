@@ -29,8 +29,9 @@ func TestIndependentProcesses(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{"version"}, "Norain 3.0.1"},
-		{[]string{"--version"}, "Norain 3.0.1"},
+		{[]string{"version"}, "Norain 3.0.2-dev.2"},
+		{[]string{"--version"}, "Norain 3.0.2-dev.2"},
+		{[]string{"help", "upgrade"}, "-offline"},
 		{[]string{"-help"}, "norain3 [-dir"},
 		{[]string{"--help"}, "desktop"},
 		{[]string{"proxy", "-help"}, "-mode"},

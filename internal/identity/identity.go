@@ -17,6 +17,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"syscall"
 	"time"
 )
 
@@ -231,7 +233,7 @@ func (r Roster) Remove(k Keys, name string) (Roster, error) {
 }
 
 func Read[T any](path string) (v T, err error) {
-	b, err := os.ReadFile(path)
+	b, err := ReadFile(path)
 	if err != nil {
 		return v, err
 	}
@@ -260,5 +262,14 @@ func Write(path string, v any) error {
 	if ce != nil {
 		return ce
 	}
-	return os.Rename(f.Name(), path)
+	// A Windows reader can briefly deny FILE_SHARE_DELETE. Keep the atomic
+	// replacement and surface a persistent failure to all durable writers.
+	for attempt := 0; ; attempt++ {
+		e = os.Rename(f.Name(), path)
+		if runtime.GOOS != "windows" || e == nil || attempt >= 5 ||
+			!(errors.Is(e, os.ErrPermission) || errors.Is(e, syscall.Errno(32))) {
+			return e
+		}
+		time.Sleep((5 * time.Millisecond) << attempt)
+	}
 }

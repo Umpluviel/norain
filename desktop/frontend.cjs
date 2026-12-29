@@ -10,7 +10,7 @@ const {setTimeout:delay}=require('node:timers/promises')
 const {isSea}=require('node:sea')
 const bin=isSea()?path.dirname(process.execPath):__dirname
 const [folder,kind,...options]=process.argv.slice(2)
-const ui={pages:['虚拟组网','网络代理','文件互传'],modes:['自动分流','增强自动分流','全局代理','指定代理，其余直连','指定直连，其余代理','自定义规则']}
+const ui={pages:['虚拟组网','网络代理','文件互传','设置'],modes:['自动分流','增强自动分流','全局代理','指定代理，其余直连','指定直连，其余代理','自定义规则']}
 const jobStatus={pending:'待确认',waiting:'等待对方',queued:'排队中',running:'传输中',retrying:'等待重连',paused:'已暂停',completed:'已校验',rejected:'已拒绝',cancelled:'已取消',failed:'失败'}
 const modes=['auto','enhanced','global','include','exclude','custom']
 const size=bytes=>{
@@ -46,14 +46,26 @@ function present(reply){
   return reply
 }
 
-let core,ep,exited=false,closing=false,errText=''
+let core,ep,exited=false,closing=false,errText='',cleanShutdown=false
 function readEndpoint(){
   let value
-  try{value=JSON.parse(fs.readFileSync(path.join(folder,'control.key'),'utf8'))}
+  try{
+    const file=path.join(folder,'control.key')
+    const info=fs.lstatSync(file)
+    if(!info.isFile()||info.size>4096)throw Error('本机控制文件类型或大小异常')
+    value=JSON.parse(fs.readFileSync(file,'utf8'))
+  }
   catch(e){if(e.code==='ENOENT')return;throw e}
   const m=/^127\.0\.0\.1:([1-9]\d{0,4})$/.exec(value.Addr)
   if(!m||+m[1]>65535||!/^[a-zA-Z0-9]{32,128}$/.test(value.Token))throw Error('本机控制地址无效')
-  return {port:+m[1],token:value.Token}
+  return {port:+m[1],token:value.Token,pid:value.PID,api:value.DesktopAPI??0,
+    version:typeof value.CoreVersion==='string'?value.CoreVersion:'',desktopReconnect:value.DesktopReconnect===true}
+}
+// A window is bound to one core. An attached client must not send its old
+// token to a reused port or silently take over a replaced process.
+function currentSession(){
+  const current=readEndpoint()
+  return current&&current.port===ep.port&&current.token===ep.token&&current.pid===ep.pid
 }
 async function connect(){
   const previous=readEndpoint()
@@ -66,12 +78,13 @@ async function connect(){
   core.stderr.setEncoding('utf8')
   core.stderr.on('data',s=>{errText=(errText+s).slice(-2048)})
   core.on('error',e=>{errText=e.message;exited=true})
+  core.on('exit',code=>{exited=true;cleanShutdown=code===0})
   core.on('close',()=>{exited=true})
   for(let i=0;i<120;i++){
     await delay(90)
     if(exited||closing)throw Error(errText.trim()||'本机节点已结束')
     const fresh=readEndpoint()
-    if(fresh&&fresh.token!==previous?.token)return fresh
+    if(fresh&&fresh.token!==previous?.token&&fresh.pid===core.pid)return fresh
   }
   throw Error('启动超时，请检查配置目录权限')
 }
@@ -108,18 +121,30 @@ async function main(){
   process.stdout.on('error',finish)
   try{
     ep=await connect()
-    process.stdout.write(JSON.stringify({Pages:ui.pages,Modes:ui.modes})+'\n')
+    if(ep.api!==0&&ep.api!==1)throw Error('本机核心的管理接口与当前桌面不兼容，请使用对应版本的桌面程序。')
+    process.stdout.write(JSON.stringify({Pages:ui.pages,Modes:ui.modes,DesktopReconnect:ep.desktopReconnect,
+      DesktopAPI:ep.api,CoreVersion:ep.version})+'\n')
     for await(const line of lines){
       if(closing)break
       try{
+        if(exited||!currentSession()){
+          if(kind==='attach')cleanShutdown=true
+          throw Error('原控制会话已结束')
+        }
         const q=JSON.parse(line)
         const answer=await dispatch(q)
         process.stdout.write(JSON.stringify(answer)+'\n')
       }catch(e){
-        process.stdout.write(JSON.stringify({Error:errText.trim()||e.message,Ended:exited})+'\n')
+        // Shutdown withdraws control.key shortly before process exit.
+        // Let the owned child report its exit code before identifying a crash.
+        if(kind==='start'&&!exited)await delay(140)
+        if(kind==='attach'){
+          try{if(!currentSession())cleanShutdown=true}catch{}
+        }
+        process.stdout.write(JSON.stringify({Error:errText.trim()||e.message,Ended:exited||cleanShutdown,CleanShutdown:cleanShutdown})+'\n')
       }
     }
-  }catch(e){process.stdout.write(JSON.stringify({Error:e.message})+'\n')}
+  }catch(e){process.stdout.write(JSON.stringify({Error:e.message,Ended:exited,CleanShutdown:cleanShutdown})+'\n')}
   finally{finish();lines.close()}
 }
 main()

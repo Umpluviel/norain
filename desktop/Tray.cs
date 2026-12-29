@@ -47,10 +47,11 @@ namespace Norain {
         }
         void SetUpTray(){
             var menu=new ContextMenuStrip();
-            menu.Items.Add("打开 Norain",null,(s,e)=>RestoreWindow());
+            menu.Items.Add("打开 "+host.NetworkLabel,null,(s,e)=>RestoreWindow());
+            menu.Items.Add("管理多个网络",null,(s,e)=>{RestoreWindow();if(networkSwitcher.Enabled)ManageNetworks();});
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(host.Attach?"退出管理窗口（保留已有节点）":"退出并停止节点",null,(s,e)=>Quit());
-            tray=new NotifyIcon{Icon=Icon,Text="Norain 3.0",ContextMenuStrip=menu,Visible=true};
+            tray=new NotifyIcon{Icon=Icon,Text="Norain · "+host.NetworkLabel,ContextMenuStrip=menu,Visible=true};
             tray.MouseDoubleClick+=(s,e)=>{if(e.Button==MouseButtons.Left)RestoreWindow();};
             tray.BalloonTipClicked+=(s,e)=>{RestoreWindow();Tab(2);};
             FormClosing+=(s,e)=>{
@@ -68,13 +69,14 @@ namespace Norain {
             };
         }
         void UpdateTray(){
-            string text=state==null?"Norain 3.0 · 等待入网":"Norain 3.0 · "+state.IP+" · "+
-                state.Peers.Count(p=>p.Path!="unreachable")+"/"+state.Peers.Length+" 个对端可用";
+            string text="Norain · "+host.NetworkLabel+" · "+(state==null?"等待入网":state.IP+" · "+
+                state.Peers.Count(p=>p.Path!="unreachable")+"/"+state.Peers.Length+" 个对端可用");
+            if(text.Length>63)text=text.Substring(0,62)+"…";
             if(tray.Text!=text)tray.Text=text;
             var jobsWaiting=state==null?new Job[0]:state.Jobs.Where(j=>j.CanAccept).ToArray();
             string ids=string.Join(",",jobsWaiting.Select(j=>j.ID));
             if(!Visible&&ids!=""&&ids!=pendingFiles)
-                tray.ShowBalloonTip(5000,"Norain 文件互传","有 "+jobsWaiting.Length+" 个文件请求等待确认，点击查看。",ToolTipIcon.Info);
+                tray.ShowBalloonTip(5000,"Norain 文件互传 · "+host.NetworkLabel,"有 "+jobsWaiting.Length+" 个文件请求等待确认，点击查看。",ToolTipIcon.Info);
             pendingFiles=ids;
         }
     }

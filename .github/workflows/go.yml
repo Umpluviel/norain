@@ -17,7 +17,32 @@ jobs:
           cache: false
       - run: go mod download
       - run: go mod verify
+      - run: node --test desktop/frontend_test.cjs
       - run: go vet ./...
       - run: go test -count=1 -timeout=180s ./...
       - run: go build -trimpath -o norain3.exe ./cmd/norain
       - run: ./norain3.exe version
+      - name: Windows installer rollback in a temporary profile
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./installer/windows/test.ps1
+      - name: Linux installer first install and in-place upgrade
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -eu
+          testroot="$(mktemp -d)"
+          cp norain3.exe "$testroot/norain3"
+          zip -j installer/linux/payload.zip "$testroot/norain3"
+          go test -tags installer -count=1 ./installer/linux
+          digest=$(sha256sum installer/linux/payload.zip | cut -d ' ' -f1)
+          go build -tags installer -ldflags "-X main.payloadSHA256=$digest" -o "$testroot/setup" ./installer/linux
+          export HOME="$testroot/home"
+          mkdir "$HOME"
+          "$testroot/setup" --yes --dir "$testroot/bin" --profile "$testroot/custom profile" --path=false
+          "$testroot/bin/norain3" network create -name Test
+          "$testroot/bin/norain3" upgrade check -offline -json > "$testroot/before"
+          "$testroot/setup" --yes --dir "$testroot/bin"
+          "$testroot/bin/norain3" upgrade check -offline -json > "$testroot/after"
+          cmp "$testroot/before" "$testroot/after"
+          test ! -e "$HOME/.profile"

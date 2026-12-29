@@ -27,13 +27,15 @@ import (
 var ErrUpdated = errors.New("signed membership updated, restart required")
 
 type Options struct {
-	TunName  string
-	Listen   string
-	PublicIP string
-	UDP      string
-	System   bool
-	STUN     []string
-	Relay    string
+	ProgramVersion string
+	ControlRetry   func() (automatic, manual bool)
+	TunName        string
+	Listen         string
+	PublicIP       string
+	UDP            string
+	System         bool
+	STUN           []string
+	Relay          string
 	// Restrict all candidates to loopback for isolated integration tests.
 	Loopback bool
 	mux      ice.UDPMux
@@ -42,35 +44,49 @@ type Options struct {
 }
 
 type Node struct {
-	physical    atomic.Pointer[net.Interface]
-	Tunnel      *tunnel.Tunnel
-	ctx         context.Context
-	cancel      context.CancelFunc
-	me          identity.Member
-	keys        identity.Keys
-	roster      identity.Roster
-	opt         Options
-	events      chan func()
-	done        chan struct{}
-	failed      chan error
-	closeOnce   sync.Once
-	links       map[netip.Addr]*link
-	grants      map[netip.Addr]grant
-	dialing     map[netip.Addr]bool
-	diagnostics map[netip.Addr]string
-	sessions    map[path]*session
-	selected    map[netip.Addr]path
-	retry       map[path]time.Time
-	expiry      map[netip.Addr]time.Time
-	services    []io.Closer
+	physical     atomic.Pointer[net.Interface]
+	Tunnel       *tunnel.Tunnel
+	ctx          context.Context
+	cancel       context.CancelFunc
+	me           identity.Member
+	keys         identity.Keys
+	roster       identity.Roster
+	opt          Options
+	events       chan func()
+	done         chan struct{}
+	failed       chan error
+	closeOnce    sync.Once
+	links        map[netip.Addr]*link
+	grants       map[netip.Addr]grant
+	control      map[netip.Addr]*controlPlan
+	autoControl  bool
+	nextControl  time.Time
+	routeChanged atomic.Bool
+	checkingIPs  bool
+	lastIPs      map[netip.Addr]bool
+	diagnostics  map[netip.Addr]string
+	sessions     map[path]*session
+	selected     map[netip.Addr]path
+	retry        map[path]time.Time
+	expiry       map[netip.Addr]time.Time
+	services     []io.Closer
+	offer        []byte
+	selfHint     *endpointHint
 }
 
 // Only called after checking that address is a local unicast IP:port.
 func (opt Options) listener(address string) (*net.ListenConfig, error) {
-	if !opt.System {
-		return &net.ListenConfig{}, nil
+	ip := netip.MustParseAddrPort(address).Addr()
+	if opt.Loopback && !ip.IsLoopback() {
+		return nil, errors.New("回环测试模式不能监听非回环地址")
 	}
-	return physical.Listener(netip.MustParseAddrPort(address).Addr(), opt.TunName)
+	// Userspace nodes can outlive a capture started by a different profile.
+	// Pin all real listeners, including the shared ICE mux, before binding.
+	skip := ""
+	if opt.System {
+		skip = opt.TunName
+	}
+	return physical.Listener(ip, skip)
 }
 
 func (opt Options) listenUDP(address string) (net.PacketConn, error) {
@@ -116,9 +132,11 @@ func Start(ctx context.Context, k identity.Keys, r identity.Roster, opt Options)
 		return nil, errors.New("at most four STUN addresses")
 	}
 	expiry := map[netip.Addr]time.Time{}
+	control := map[netip.Addr]*controlPlan{}
 	for _, m := range r.Members {
 		cert, _ := x509.ParseCertificate(m.Cert)
 		expiry[m.IP] = cert.NotAfter
+		control[m.IP] = new(controlPlan)
 	}
 	if !expiry[me.IP].After(time.Now()) {
 		return nil, errors.New("local device certificate expired")
@@ -127,7 +145,8 @@ func Start(ctx context.Context, k identity.Keys, r identity.Roster, opt Options)
 	n := &Node{
 		ctx: ctx, cancel: cancel, me: me, keys: k, roster: r, opt: opt, expiry: expiry,
 		events: make(chan func(), 512), done: make(chan struct{}), failed: make(chan error, 1),
-		links: map[netip.Addr]*link{}, dialing: map[netip.Addr]bool{},
+		links: map[netip.Addr]*link{}, control: control,
+		offer:       localOffer(opt.ProgramVersion),
 		diagnostics: map[netip.Addr]string{}, sessions: map[path]*session{},
 		retry: map[path]time.Time{}, selected: map[netip.Addr]path{},
 	}
@@ -271,15 +290,24 @@ func (n *Node) run() {
 	defer n.cleanup()
 	t := time.NewTicker(200 * time.Millisecond)
 	defer t.Stop()
+	previous := time.Now()
 	for ticks := 0; ; {
 		select {
 		case <-n.ctx.Done():
 			return
 		case f := <-n.events:
 			f()
-		case now := <-t.C:
+		case <-t.C:
+			now := time.Now()
+			// Use wall time as some platforms pause their monotonic clock in sleep.
+			wake := n.routeChanged.Swap(false) || now.UnixMilli()-previous.UnixMilli() > 3000
+			previous = now
+			if ticks%5 == 0 || wake || (!n.nextControl.IsZero() && !now.Before(n.nextControl)) {
+				n.maintain(now, wake)
+			}
 			if ticks%5 == 0 {
-				n.maintain(now)
+				n.checkLocalAddresses()
+				n.announce()
 			}
 			n.reconcile(now)
 			ticks++
@@ -287,7 +315,13 @@ func (n *Node) run() {
 	}
 }
 
-func (n *Node) maintain(now time.Time) {
+func (n *Node) maintain(now time.Time, wake bool) {
+	automatic, manual := true, false
+	if n.opt.ControlRetry != nil {
+		automatic, manual = n.opt.ControlRetry()
+	}
+	n.autoControl = automatic
+	n.nextControl = time.Time{}
 	if now.After(n.expiry[n.me.IP]) {
 		n.fail(errors.New("device expired"))
 		return
@@ -303,12 +337,30 @@ func (n *Node) maintain(now time.Time) {
 			n.diagnostics[m.IP] = "certificate expired"
 			continue
 		}
-		if m.Address != "" && n.links[m.IP] == nil && !n.dialing[m.IP] {
-			n.dialing[m.IP] = true
-			go func() { n.dial(m); n.post(func() { delete(n.dialing, m.IP) }) }()
+		if n.links[m.IP] != nil {
+			continue
+		}
+		plan := n.control[m.IP]
+		target, changed := n.controlTarget(m, now, automatic, manual)
+		if target == "" {
+			continue
+		}
+		if plan.start(now, automatic, manual, wake || changed) {
+			plan.lastTarget = target
+			go func() {
+				err := n.dial(m, target)
+				n.post(func() {
+					plan.dialing = false
+					if err != nil && n.links[m.IP] == nil {
+						plan.failed(time.Now(), err, n.opt.ControlRetry != nil)
+						n.scheduleControl(plan)
+					}
+				})
+			}()
+		} else {
+			n.scheduleControl(plan)
 		}
 	}
-	n.announce()
 }
 
 func (n *Node) via(ip netip.Addr) *link {
@@ -409,6 +461,14 @@ type Status struct {
 	Name                    string
 	IP                      netip.Addr
 	Control                 bool
+	ProgramVersion          string   `json:",omitempty"`
+	ProtocolVersion         int      `json:",omitempty"`
+	Capabilities            []string `json:",omitempty"`
+	Negotiation             string   `json:",omitempty"`
+	ControlSource           string   `json:",omitempty"`
+	ControlState            string
+	ControlError            string    `json:",omitempty"`
+	NextControlRetry        time.Time `json:",omitzero"`
 	Path                    string
 	Candidates              []string
 	STUN                    []string
@@ -422,17 +482,28 @@ func (n *Node) Status() []Status {
 	out := make(chan []Status, 1)
 	n.post(func() {
 		var rows []Status
+		now := time.Now()
 		for _, m := range n.roster.Members {
 			if m.IP == n.me.IP {
 				continue
 			}
 			row := Status{Name: m.Name, IP: m.IP, Control: n.links[m.IP] != nil, Path: "unreachable", Diagnostic: n.diagnostics[m.IP]}
+			plan := n.control[m.IP]
+			plan.describe(&row, n.autoControl, m.Address != "" || n.confirmedHint(m.IP, now), now.After(n.expiry[m.IP]))
+			if plan.incompatible {
+				row.Negotiation = "incompatible"
+			}
 			row.DirectBytes, row.RelayBytes = n.Tunnel.Bind.Traffic(m.IP)
 			row.Reason = "等待 ICE 双向连通检查"
 			if n.via(m.IP) == nil {
-				row.Reason = "暂无可达的控制入口或共同在线成员"
+				row.Reason = "等待引导节点，暂无可达的控制入口或共同在线成员"
 			}
 			if l := n.links[m.IP]; l != nil {
+				row.Negotiation = l.agreed.state
+				row.ProgramVersion = l.agreed.program
+				row.ProtocolVersion = l.agreed.version
+				row.Capabilities = slices.Clone(l.agreed.features)
+				row.ControlSource = l.source
 				row.STUN = l.stunAddresses(false)
 				row.ControlAddress = l.remote
 				row.TURN = l.hello.TURN.Address

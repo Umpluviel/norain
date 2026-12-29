@@ -13,6 +13,7 @@ import (
 // The exit listener has its own, narrower grant list.
 type meshAccess struct {
 	iface         string
+	owner         string
 	local         netip.Addr
 	peers, guests []string
 	port          uint16
@@ -20,6 +21,9 @@ type meshAccess struct {
 
 func accessFor(iface string, local netip.Addr, roster identity.Roster, c Config) meshAccess {
 	m := meshAccess{iface: iface, local: local, port: c.Port}
+	if me, ok := roster.ByIP(local); ok {
+		m.owner = me.ID()
+	}
 	for _, member := range roster.Members {
 		if member.IP == local || !identity.Subnet.Contains(member.IP) {
 			continue

@@ -71,7 +71,7 @@ namespace Norain {
             leave=Btn(members,"退出网络",702,14,126,()=>{if(Ask("退出后需要新的邀请。建网者须在线，确认退出？"))Act(new{Action="leave"});});
             peers=Grid(members,20,64,809,185,"成员|150","虚拟 IP|148","连接路径|150","控制通道|108","直连流量|120","中继流量|112");
             peers.DoubleClick+=(s,e)=>PeerDetail();
-            peers.SelectedIndexChanged+=(s,e)=>topology.Invalidate();
+            peers.SelectedIndexChanged+=(s,e)=>{topology.Invalidate();UpdateTraffic();};
             traffic=Txt(members,"",22,252,800,40,13,false,Muted);
             Btn(members,"发送文件",22,311,113,()=>WithPeer(m=>{Tab(2);to.Text=m.Name;}),true);
             Btn(members,"连接诊断",146,311,113,PeerDetail);
@@ -82,7 +82,17 @@ namespace Norain {
             var m=state==null||peers.SelectedItems.Count==0?null:state.Peers.FirstOrDefault(x=>x.IP==peers.SelectedItems[0].Name);
             if(m==null)Note("请先在成员列表中选择设备",true);else action(m);
         }
-        void PeerDetail(){WithPeer(m=>ShowText(m.Name+"  /  连接诊断",m.IP+"\n"+m.Path+"\n"+m.Reason+"\n最近收包  "+m.LastICE+"\nSTUN  "+string.Join(", ",m.STUN??new string[0])+"\n"+m.Diagnostic));}
+        void PeerDetail(){
+            WithPeer(m=>ShowText(m.Name+"  /  连接诊断",m.IP+"\n"+m.ControlDetail+"\n"+m.ProtocolDetail+
+              "\n数据路径  "+m.Path+"\n"+m.Reason+"\n最近收包  "+m.LastICE+
+              "\nSTUN  "+string.Join(", ",m.STUN??new string[0])+"\n"+m.Diagnostic));
+        }
+        void UpdateTraffic(){
+            if(state==null)return;
+            var selected=peers.SelectedItems.Count==0?null:state.Peers.FirstOrDefault(x=>x.IP==peers.SelectedItems[0].Name);
+            if(selected!=null)traffic.Text=selected.ControlDetail;
+            else traffic.Text=state.Peers.Length==0?"暂无其他成员。邀请第一台设备开始通信。":"实线代表直连，虚线代表中继，空心点代表暂无路径。双击成员查看诊断。";
+        }
         void UpdateNetwork(){
             welcome.Visible=state==null;network.Visible=state!=null;if(state==null){topology.ResetPeers(null);return;}
             var s=state;
@@ -90,8 +100,8 @@ namespace Norain {
             summary.Text=s.Summary;
             topology.ResetPeers(s.Peers);
             invite.Visible=remove.Visible=s.Device==s.Owner;leave.Visible=!invite.Visible;
-            Rows(peers,s.Peers.Select(m=>new ListViewItem(new[]{m.Name,m.IP,m.Route,m.Control?"已连接":"未连接",m.DirectText,m.RelayText}){Name=m.IP}).ToArray());
-            traffic.Text=s.Peers.Length==0?"暂无其他成员。邀请第一台设备开始通信。":"实线代表直连，虚线代表中继，空心点代表暂无路径。双击成员查看诊断。";
+            Rows(peers,s.Peers.Select(m=>new ListViewItem(new[]{m.Name,m.IP,m.Route,m.ControlText,m.DirectText,m.RelayText}){Name=m.IP}).ToArray());
+            UpdateTraffic();
         }
     }
 }

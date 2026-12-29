@@ -18,8 +18,8 @@ import (
 func TestRankAndExpiry(t *testing.T) {
 	s := newSelector()
 	items := []candidate{{x: proxy.Exit{ID: "A"}}, {x: proxy.Exit{ID: "B"}}}
-	a := sample{Checked: time.Now(), Reachable: 2, score: 100}
-	b := sample{Checked: time.Now(), Reachable: 1, score: 20}
+	a := sample{measured: items[0].x, Checked: time.Now(), Reachable: 2, score: 100}
+	b := sample{measured: items[1].x, Checked: time.Now(), Reachable: 1, score: 20}
 	check := func(want string) {
 		t.Helper()
 		s.measurements["A"], s.measurements["B"] = a, b
@@ -88,7 +88,7 @@ func TestExitFailover(t *testing.T) {
 		}
 		id := k.Device.ID()
 		rt.exits[id] = record{proxy.Exit{ID: id, Address: netip.AddrPortFrom(n.Tunnel.IP, 1080), Grant: g}, time.Now(), "ready"}
-		s.measurements[id] = sample{Checked: time.Now(), Reachable: 2, score: int64(i+1) * 100}
+		s.measurements[id] = sample{measured: rt.exits[id].exit, Checked: time.Now(), Reachable: 2, score: int64(i+1) * 100}
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()

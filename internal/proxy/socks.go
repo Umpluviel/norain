@@ -49,6 +49,10 @@ func Egress(iface string, excluded []netip.Addr) DialFunc {
 }
 
 func egressWithResolver(iface string, excluded []netip.Addr, resolver *net.Resolver) DialFunc {
+	return checkedEgress(iface, excluded, resolver, nil)
+}
+
+func checkedEgress(iface string, excluded []netip.Addr, resolver *net.Resolver, check func() error) DialFunc {
 	return func(ctx context.Context, proto, target string) (net.Conn, error) {
 		ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		defer cancel()
@@ -122,6 +126,12 @@ func egressWithResolver(iface string, excluded []netip.Addr, resolver *net.Resol
 				}
 				physical.Bind(&d, device, ip.Is4())
 			}
+			// DNS lookup and previous connection attempts may take seconds.
+			if check != nil {
+				if err := check(); err != nil {
+					return nil, err
+				}
+			}
 			dctx := ctx
 			var stop context.CancelFunc
 			if i < len(candidates)-1 {
@@ -171,12 +181,15 @@ func (srv *Server) Serve(ctx context.Context, l net.Listener, public bool) {
 		if e != nil {
 			return
 		}
-		select {
-		case srv.slots <- struct{}{}:
-			go func() { defer func() { <-srv.slots }(); srv.handle(ctx, c, public) }()
-		default:
-			c.Close()
-		}
+		srv.dispatch(ctx, c, public)
+	}
+}
+func (srv *Server) dispatch(ctx context.Context, c net.Conn, public bool) {
+	select {
+	case srv.slots <- struct{}{}:
+		go func() { defer func() { <-srv.slots }(); srv.handle(ctx, c, public) }()
+	default:
+		c.Close()
 	}
 }
 func reply(c net.Conn, code byte, addr string) error {

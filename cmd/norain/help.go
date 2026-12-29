@@ -1,16 +1,21 @@
 package main
 
-const version = "3.0.1"
+const version = "3.0.2-dev.2"
+const desktopAPI = 1
+const profileFormat = 1
 const intro = `Norain ` + version + `  |  私有组网 · 网络代理 · 文件互传
 
-用法  norain3 [-dir 配置目录] 命令 [子命令] [选项]
+用法  norain3 [-dir 配置目录] [-network 网络名称] 命令 [子命令] [选项]
 帮助  norain3 -help   ·   norain3 help proxy   ·   norain3 file send -help
 
   version           显示程序版本
+  upgrade check     只读检查升级前的设备身份、成员表和本地设置
+  upgrade health    检查运行核心的身份、虚拟 IP、成员和代理状态
   desktop [-tun]    Windows 桌面，关闭窗口后留在托盘，再次启动可恢复
   open              打开运行中的节点，退出管理窗口后独立节点继续运行
   demo              在本机临时运行三个节点，测试虚拟 IP 通信
   network           创建网络、申请加入、签发邀请和管理成员
+  networks          管理多个独立网络，使用 -network 选择一个网络
   up                前台运行节点，按 Ctrl+C 正常停止
   start             无窗口后台运行节点，选项同 up，用 stop 停止
   status [-json]    查看当前节点的路径、最近收包时间和流量
@@ -24,6 +29,39 @@ const intro = `Norain ` + version + `  |  私有组网 · 网络代理 · 文件
 -dir 写在命令前。带空格的路径请加双引号。不要共享 .key 文件。
 控制运行中节点的命令在第二个终端执行，并使用同一配置目录。
 Windows 也可直接双击 Norain-Desktop.exe。Linux 使用命令行。`
+
+const upgradeHelp = `升级检查  ·  norain3 -dir <原配置目录> upgrade <子命令>
+
+  check [-offline|-live] [-json] [-allow-empty]  只读预检
+  -offline       额外确认核心锁与写入锁空闲，手动升级前请使用
+  -live          允许节点运行时核对磁盘配置，不探测控制端口
+  -json          输出版本、身份指纹、成员表版本、虚拟地址和失败原因
+  -allow-empty   安装器可接受尚未初始化设备的目录
+
+  snapshot -out <新目录绝对路径>   停机后创建并验证私有配置副本，含密钥
+  health [-pid PID] [-timeout 12s] [-json]   核对运行中的节点和身份
+  verify -package <本地安装包> -sha256 <可信摘要>   检查安装包
+  fetch -url <HTTPS地址> -out <新文件> -sha256 <可信摘要>   校验后保存
+
+普通检查仅探测本机旧版控制端口。实时预检不能替代停机持锁后的复查。
+健康结果 pending 表示本地核心可用，外部连通或代理恢复待验证。
+升级前请通过可信渠道独立核对目标平台、版本和完整 SHA-256。`
+
+const networksHelp = `多网络  ·  norain3 [-dir 主配置目录] networks 子命令
+
+  add 办公           创建空的独立配置目录，不复制任何密钥和授权
+  list [-json]       列出默认网络和各子网络的身份、成员资格及运行状态
+  status [-json]     同 list
+  start [-loopback] [-family 4|6]    批量启动已入网子网络的用户态核心
+  stop               只停止此前由批量启动管理、仍能核实归属的子网络
+
+  norain3 -network 办公 network request -name Laptop
+  norain3 -network 办公 network join -file invite.nri -id <建网者指纹>
+  norain3 -network 办公 start
+  norain3 -network 办公 file list
+
+未指定 -network 时使用 default 原配置。多个用户态网络可并行，即使虚拟 IP 相同。
+整机同时只允许一个系统 TUN。原位升级前请先正常停止同一安装下的子网络。`
 
 const networkHelp = `组网  ·  norain3 network 子命令
 
@@ -116,6 +154,10 @@ const usage = intro + "\n\n" + networkHelp + "\n\n" + upHelp + "\n\n" + proxyHel
 
 func helpFor(topic string) string {
 	switch topic {
+	case "networks":
+		return networksHelp
+	case "upgrade":
+		return upgradeHelp
 	case "network":
 		return networkHelp
 	case "up", "start", "desktop", "open", "status":

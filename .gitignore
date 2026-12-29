@@ -1,5 +1,8 @@
 /build/
 norain.profile
+membership.guard
+core.lock
+write.lock
 /installer/linux/payload.zip
 .norain/
 .lab/

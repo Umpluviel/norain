@@ -182,7 +182,8 @@ namespace Norain {
                 if(xs.Length>0)exit.SelectedIndex=Math.Max(0,Array.FindIndex(xs,v=>v.ID==id));
             }
             mode.Enabled=iface.Enabled=exit.Enabled=!active;enable.Enabled=joined&&s.System&&!active&&ExitID!="";
-            tune.Enabled=!host.Attach&&(!joined||!s.System);stop.Enabled=active||(joined&&s.SystemProxyPaused);offer.Enabled=joined;
+            bool preferenceError=joined&&!string.IsNullOrEmpty(s.ProxyPreferenceError);
+            tune.Enabled=!host.Attach&&(!joined||!s.System);stop.Enabled=active||preferenceError||(joined&&s.SystemProxyPaused);offer.Enabled=joined;
             pauseSystem.Enabled=!active;
             if(active)pauseSystem.Checked=s.SystemProxyPaused;
             if(active&&!exit.DroppedDown){
@@ -197,6 +198,9 @@ namespace Norain {
                 tunInfo.Text=(string.IsNullOrEmpty(s.SelectedExit)?"暂无出口":"当前出口  "+s.SelectedExit)+"   "+s.SelectionReason;
                 if(!string.IsNullOrEmpty(s.BypassError))stats.Text="直连路由更新失败  "+s.BypassError;
             }
+            stats.ForeColor=preferenceError?Red:Muted;
+            if(preferenceError)stats.Text=(active?"代理仍在运行":"代理未启用")+"    ·    代理设置异常\n"+s.ProxyPreferenceError+
+                (active&&!string.IsNullOrEmpty(s.BypassError)?"\n"+stats.Text:"");
             reg.Text=joined&&s.Port>0?"已注册  ·  "+s.Port:"尚未注册";
             if(!joined){configKey=null;allowed.Items.Clear();return;}
             Sync(iface,s.Interfaces);Sync(outside,new[]{"系统默认出口"}.Concat(s.Interfaces).ToArray(),s.ExitInterface);

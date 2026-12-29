@@ -13,9 +13,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"norain.local/norain/internal/app"
-	"norain.local/norain/internal/identity"
-	"norain.local/norain/internal/proxy"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,48 +22,174 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"norain.local/norain/internal/app"
+	"norain.local/norain/internal/identity"
+	"norain.local/norain/internal/instancelock"
+	"norain.local/norain/internal/proxy"
 )
 
-type endpoint struct{ Addr, Token string }
+type endpoint struct {
+	Addr, Token      string
+	PID              int    `json:",omitempty"`
+	DesktopAPI       int    `json:",omitempty"`
+	CoreVersion      string `json:",omitempty"`
+	DesktopReconnect bool   `json:",omitempty"`
+	PhysicalSockets  bool   `json:",omitempty"`
+}
 type admin struct {
 	endpoint
 	d      profile
+	lock   *os.File
 	srv    *http.Server
 	active atomic.Pointer[app.Runtime]
 	stop   chan struct{}
 	once   sync.Once
 }
 
+func (d profile) readEndpoint() (endpoint, error) {
+	path := d.path("control.key")
+	info, err := os.Lstat(path)
+	if err != nil {
+		return endpoint{}, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > 4096 {
+		return endpoint{}, errors.New("本机控制文件 control.key 类型或大小异常")
+	}
+	ep, err := identity.Read[endpoint](path)
+	if errors.Is(err, os.ErrNotExist) {
+		// The owner can retire the endpoint between Lstat and ReadFile.
+		return endpoint{}, err
+	}
+	if err != nil || !ep.valid() {
+		return endpoint{}, errors.New("本机控制文件 control.key 无效或无法读取")
+	}
+	return ep, nil
+}
+
+// Older cores do not acquire core.lock. Never send a token to a potentially
+// reused port. Only a definite refusal establishes that a stale listener is gone.
+func (d profile) legacyRunning() (bool, error) {
+	last, err := d.readEndpoint()
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	c, err := net.DialTimeout("tcp4", last.Addr, time.Second)
+	if errors.Is(err, connectionRefused) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("无法确认旧节点已停止: %w", err)
+	}
+	c.Close()
+	return true, nil
+}
+
 func (d profile) local() (*admin, error) {
+	return d.openControl(false)
+}
+
+func (d profile) openControl(desktop bool) (*admin, error) {
 	if e := os.MkdirAll(string(d), 0700); e != nil {
 		return nil, e
 	}
-	l, e := net.Listen("tcp4", "127.0.0.1:0")
+	lock, e := instancelock.Acquire(string(d))
 	if e != nil {
 		return nil, e
 	}
-	a := &admin{d: d, stop: make(chan struct{}), endpoint: endpoint{l.Addr().String(), rand.Text() + rand.Text()}}
+	a := &admin{d: d, lock: lock, stop: make(chan struct{})}
+	var l net.Listener
 	e = d.locked(func() error {
-		if last, e := identity.Read[endpoint](d.path("control.key")); e == nil && last.valid() {
-			if c, e := net.DialTimeout("tcp", last.Addr, 500*time.Millisecond); e == nil {
-				c.Close()
-				return errors.New("该目录已有节点运行，使用 norain3 open 打开")
+		busy, err := d.legacyRunning()
+		if err != nil {
+			return err
+		}
+		if busy {
+			return errors.New("该目录已有节点运行，使用 norain3 open 打开")
+		}
+		if err := d.checkParentLock(); err != nil {
+			return err
+		}
+		if desktop {
+			if err := d.initDesktop(); err != nil {
+				return err
 			}
 		}
+		l, err = net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			return err
+		}
+		a.endpoint = endpoint{Addr: l.Addr().String(), Token: rand.Text() + rand.Text(), PID: os.Getpid(), DesktopReconnect: true, DesktopAPI: desktopAPI, CoreVersion: version, PhysicalSockets: true}
 		return identity.Write(d.path("control.key"), a.endpoint)
 	})
 	if e != nil {
-		l.Close()
+		if l != nil {
+			l.Close()
+		}
+		lock.Close()
 		return nil, e
 	}
 	a.srv = &http.Server{Handler: a, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 20 * time.Second}
 	go a.srv.Serve(l)
 	return a, nil
 }
-func (a *admin) close() { a.srv.Close(); os.Remove(a.d.path("control.key")) }
+func (a *admin) close() {
+	// Leave the listener reachable to legacy probes until our endpoint is
+	// withdrawn. A Windows reader may temporarily deny FILE_SHARE_DELETE.
+	// Check the token again on every retry. Never remove a replacement.
+	for attempt := 0; ; attempt++ {
+		current, err := a.d.readEndpoint()
+		if err == nil && current != a.endpoint {
+			break
+		}
+		if err == nil {
+			err = os.Remove(a.d.path("control.key"))
+		}
+		if err == nil || os.IsNotExist(err) {
+			break
+		}
+		if runtime.GOOS != "windows" || attempt >= 7 {
+			fmt.Fprintln(os.Stderr, "未能清理本机控制文件，请在重新启动前核对节点状态")
+			break
+		}
+		time.Sleep((5 * time.Millisecond) << attempt)
+	}
+	a.srv.Close()
+	a.lock.Close()
+}
+
+// Poll metadata instead of opening control.key while the exiting core is
+// deleting it. In particular, old Windows cores only try the removal once.
+func (d profile) waitShutdown(ctx context.Context, ep endpoint) error {
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for i := 1; ; i++ {
+		select {
+		case <-ctx.Done():
+			return errors.New("等待原节点正常退出超时，请检查运行实例")
+		case <-ticker.C:
+		}
+		if _, err := os.Lstat(d.path("control.key")); os.IsNotExist(err) {
+			return nil
+		}
+		if i%10 != 0 {
+			continue
+		}
+		current, err := d.readEndpoint()
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err == nil && current != ep {
+			return errors.New("交接期间控制端点发生变化，请检查运行实例")
+		}
+	}
+}
 func (a endpoint) valid() bool {
 	addr, e := netip.ParseAddrPort(a.Addr)
-	return e == nil && addr.Addr().String() == "127.0.0.1" && len(a.Token) > 32
+	return e == nil && addr.Port() != 0 && addr.Addr().String() == "127.0.0.1" && len(a.Token) > 32
 }
 func (d profile) desktop(args []string, attach bool) error {
 	if runtime.GOOS != "windows" {
@@ -169,8 +292,8 @@ func (d profile) invoke(ctx context.Context, args []string) error {
 		}
 		return e
 	}
-	ep, e := identity.Read[endpoint](d.path("control.key"))
-	if e != nil || !ep.valid() {
+	ep, e := d.readEndpoint()
+	if e != nil {
 		return errors.New("请先使用同一配置目录运行 norain3 up 或 desktop")
 	}
 	if args[0] == "open" {
@@ -284,15 +407,13 @@ func (d profile) invoke(ctx context.Context, args []string) error {
 		return errors.New(result.Error)
 	}
 	if action == "shutdown" {
-		for i := 0; i < 150; i++ {
-			cur, err := identity.Read[endpoint](d.path("control.key"))
-			if os.IsNotExist(err) || err == nil && cur.Token != ep.Token {
-				fmt.Println("节点已停止")
-				return nil
-			}
-			time.Sleep(100 * time.Millisecond)
+		wait, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		if err := d.waitShutdown(wait, ep); err != nil {
+			return err
 		}
-		return errors.New("节点正在关闭，请稍后查看状态")
+		fmt.Println("节点已停止")
+		return nil
 	}
 	if action == "list" && result.State == nil {
 		return errors.New("节点尚未加入网络")

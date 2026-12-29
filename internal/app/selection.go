@@ -17,6 +17,9 @@ import (
 const fastest = proxy.AutoExit
 
 type sample struct {
+	// Bind a successful probe to this exact address and authorization.
+	// An exit that was withdrawn and reissued needs a fresh measurement.
+	measured         proxy.Exit
 	Checked          time.Time
 	Reachable        int
 	LatencyMS, KiBps int64
@@ -50,6 +53,10 @@ func (a *Runtime) probe(ctx context.Context, x proxy.Exit) sample {
 var targets = []string{"https://speed.cloudflare.com/__down?bytes=65536", "https://www.apple.com/favicon.ico"}
 
 func measure(parent context.Context, dial func(context.Context, string, string) (net.Conn, error)) sample {
+	return measureTargets(parent, dial, targets)
+}
+
+func measureTargets(parent context.Context, dial func(context.Context, string, string) (net.Conn, error), targets []string) sample {
 	type result struct{ ms, rate int64 }
 	ch := make(chan result, len(targets))
 	for _, url := range targets {
@@ -125,6 +132,7 @@ func (s *selector) refresh(ctx context.Context, a *Runtime) {
 			}
 			defer func() { <-limit }()
 			m := a.probe(ctx, item.x)
+			m.measured = item.x
 			if ctx.Err() == nil {
 				s.mu.Lock()
 				s.measurements[item.x.ID] = m
@@ -141,7 +149,7 @@ func (s *selector) rank(list []candidate) []candidate {
 	var live []candidate
 	for _, item := range list {
 		m := s.measurements[item.x.ID]
-		if m.Reachable == 0 || time.Since(m.Checked) > 150*time.Second {
+		if m.measured != item.x || m.Reachable == 0 || time.Since(m.Checked) > 150*time.Second {
 			continue
 		}
 		item.sample = m
@@ -184,6 +192,9 @@ func (s *selector) run(ctx context.Context, a *Runtime) {
 	defer ticker.Stop()
 	next := time.Now().Add(90 * time.Second)
 	previous := a.available()
+	if len(previous) > 0 && len(s.rank(previous)) == 0 {
+		s.refresh(ctx, a)
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -214,6 +225,11 @@ func (s *selector) dial(ctx context.Context, a *Runtime, proto, target string) (
 	}
 	var last error
 	for i, v := range list {
+		// Authorization can change while another exit is timing out.
+		if current, ok := a.lookup(v.x.ID); !ok || current != v.x {
+			last = errors.New("出口授权已更新，等待重新验证")
+			continue
+		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -243,7 +259,8 @@ func (s *selector) dial(ctx context.Context, a *Runtime, proto, target string) (
 	return nil, fmt.Errorf("可用出口均未连通目标，未转直连: %w", last)
 }
 func (s *selector) describe(a *Runtime, snap *Snapshot) {
-	live := s.rank(a.available())
+	available := a.available()
+	live := s.rank(available)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	snap.SelectionReason = s.reason
@@ -255,6 +272,9 @@ func (s *selector) describe(a *Runtime, snap *Snapshot) {
 	for i := range snap.Exits {
 		x := &snap.Exits[i]
 		m := s.measurements[x.ID]
+		if !slices.ContainsFunc(available, func(c candidate) bool { return c.x == m.measured }) {
+			continue
+		}
 		x.Reachable = m.Reachable
 		x.LatencyMS = m.LatencyMS
 		x.KiBps = m.KiBps

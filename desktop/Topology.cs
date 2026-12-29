@@ -43,7 +43,7 @@ namespace Norain {
                 bool changed=next.Length!=nodes.Length;
                 for(int i=0;!changed&&i<nodes.Length;i++){
                     var a=nodes[i];var b=next[i];
-                    changed=a.IP!=b.IP||a.Name!=b.Name||a.Path!=b.Path||a.Control!=b.Control;
+                    changed=a.IP!=b.IP||a.Name!=b.Name||a.Path!=b.Path||a.ControlText!=b.ControlText;
                 }
                 nodes=next;
                 if(changed){Hover(-1);Invalidate();}
@@ -73,7 +73,7 @@ namespace Norain {
                 if(hover==index)return;
                 hover=index;Cursor=index<0?Cursors.Default:Cursors.Hand;
                 var n=index<0?null:nodes[index];
-                hint.SetToolTip(this,n==null?"":n.Name+"   "+n.IP+"\n"+n.Route+"   ·   控制通道"+(n.Control?"已连接":"未连接")+"\n单击选择成员，双击查看诊断");
+                hint.SetToolTip(this,n==null?"":n.Name+"   "+n.IP+"\n"+n.Route+"   ·   控制通道"+n.ControlText+"\n单击选择成员，双击查看诊断");
                 Invalidate();
             }
             protected override void OnMouseMove(MouseEventArgs e){base.OnMouseMove(e);Hover(Hit(e.Location));}

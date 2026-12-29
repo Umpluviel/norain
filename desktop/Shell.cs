@@ -8,6 +8,15 @@ using System.Windows.Forms;
 
 namespace Norain {
     internal static class Program {
+        internal const string Version="3.0.2-dev.2";
+        // During handoff the installer waits for an actual healthy core.
+        // A modal startup error in the tray would prevent automatic rollback.
+        internal static readonly string Restore=Environment.GetEnvironmentVariable("NORAIN_UPGRADE_RESTORE");
+        internal static bool Recovering {get{return Restore=="1"||Restore=="tray";}}
+        internal static void StartupFailure(string error){
+            Environment.ExitCode=1;
+            if(!Recovering)MessageBox.Show(error,"Norain 启动失败",MessageBoxButtons.OK,MessageBoxIcon.Warning);
+        }
         [STAThread] static void Main(string[] args) {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
@@ -27,7 +36,7 @@ namespace Norain {
                     catch(System.ComponentModel.Win32Exception){System.Diagnostics.Process.Start(Application.ExecutablePath,string.Join(" ",args.Select(Host.Arg)));}
                 }
             }
-            catch(Exception e){MessageBox.Show(e.Message,"Norain",MessageBoxButtons.OK,MessageBoxIcon.Warning);}
+            catch(Exception e){StartupFailure(e.Message);}
         }
     }
     sealed class Card : Panel {
@@ -47,14 +56,15 @@ namespace Norain {
         CheckBox login;
         public bool RequestTun;
         void RestartTun(){
-            if(host.Attach||!Ask("将停止当前节点，并请求管理员权限重新启动系统网卡。现有连接将中断，启动后仍需手动启用代理。是否继续？"))return;
+            if(!CanStartTun())return;
+            if(host.Attach||!Ask("将停止当前节点，并请求管理员权限启用系统网卡。现有连接将中断。若已保存启用中的代理设置，重启后将尝试恢复。是否继续？"))return;
             RequestTun=true;Close();
         }
         readonly Timer timer=new Timer{Interval=1700};
-        readonly Panel[] pages=new Panel[3];
-        readonly Button[] nav=new Button[3];
-        readonly string[] tabs={"虚拟组网","网络代理","文件互传"};
-        readonly string[] icons={"\uE968","\uE774","\uE8B7"};
+        readonly Panel[] pages=new Panel[4];
+        readonly Button[] nav=new Button[4];
+        readonly string[] tabs={"虚拟组网","网络代理","文件互传","设置"};
+        readonly string[] icons={"\uE968","\uE774","\uE8B7","\uE713"};
         Label title,chip,health,message;
         Snapshot state;
         bool refreshing,closing,busy;
@@ -151,28 +161,29 @@ namespace Norain {
                 if(done!=null)done(r);
                 else Note("操作已完成");
             }catch(Exception e){
-                if(!closing)MessageBox.Show(this,e.Message,"Norain",MessageBoxButtons.OK,MessageBoxIcon.Warning);
+                if(!closing&&host.CleanShutdown)Quit();
+                else if(!closing)MessageBox.Show(this,e.Message,"Norain",MessageBoxButtons.OK,MessageBoxIcon.Warning);
             }finally{busy=false;}
             if(!closing)await RefreshState();
         }
         void Tab(int n){
             title.Text=tabs[n];
-            for(int i=0;i<3;i++){
+            for(int i=0;i<tabs.Length;i++){
                 pages[i].Visible=n==i;
                 nav[i].ForeColor=n==i?Mint:Color.FromArgb(199,222,219);
                 nav[i].BackColor=n==i?Color.FromArgb(32,80,82):Navy;
             }
         }
         public Shell(Host h){
-            host=h;Text="Norain 3.0";Name="Norain";Font=Face(14);AutoScaleMode=AutoScaleMode.None;
+            host=h;Text="Norain  ·  "+host.NetworkLabel;Name="Norain";Font=Face(14);AutoScaleMode=AutoScaleMode.None;
             StartPosition=FormStartPosition.CenterScreen;BackColor=Color.FromArgb(244,248,247);
             ClientSize=new Size(1120,740);
             Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);
             rail=Add(this,new Panel{BackColor=Navy},0,0,204,740);
             Add(rail,new PictureBox{Image=Icon.ToBitmap(),SizeMode=PictureBoxSizeMode.Zoom},24,32,35,35);
             Txt(rail,"Norain",69,25,130,46,26,true,Color.White);
-            Txt(rail,"私有网络",26,104,150,22,12,false,Color.FromArgb(144,179,181));
-            for(int i=0;i<3;i++){
+            AddNetworkSwitcher();
+            for(int i=0;i<tabs.Length;i++){
                 int j=i;
                 var b=nav[i]=Btn(rail,"          "+tabs[i],14,138+i*57,176,()=>Tab(j),false,48);
                 b.TextAlign=ContentAlignment.MiddleLeft;b.Font=Face(15,true);b.FlatAppearance.MouseOverBackColor=Color.FromArgb(38,85,89);
@@ -181,14 +192,15 @@ namespace Norain {
                 var p=pages[i]=Add(this,new Panel{AutoScroll=true},232,94,860,590);
                 p.Anchor=Wide|AnchorStyles.Bottom;
             }
-            login=Add(rail,new CheckBox{Text="登录时自动启动",ForeColor=Color.White,Enabled=false,AutoCheck=false,Cursor=Cursors.Hand},25,588,168,36);
+            SettingsPage();login=Add(startSettings,new CheckBox{Text="登录时自动启动",ForeColor=Ink,Enabled=false,AutoCheck=false,Cursor=Cursors.Hand},22,52,360,36);
             login.Anchor=AnchorStyles.Left|AnchorStyles.Bottom;
+            if(!host.IsPrimary)login.Text="登录自启动仅在主网络设置";
             login.Click+=(s,e)=>Act(new{Action="startup",Name=login.Checked?"off":"on"},r=>{
                 login.Checked=r.Message=="on";Note(login.Checked?"登录自启动已开启，下次登录时以普通用户启动":"已关闭自启动");
             });
             health=Txt(rail,"正在启动",25,646,160,29,14,true,Mint);
             health.Anchor=AnchorStyles.Left|AnchorStyles.Bottom;
-            Txt(rail,"3.0.1   /   正式版",25,676,165,26,12,false,Color.FromArgb(159,191,192)).Anchor=health.Anchor;
+            Txt(rail,Program.Version,25,676,165,26,12,false,Color.FromArgb(159,191,192)).Anchor=health.Anchor;
             title=Txt(this,tabs[0],232,20,285,56,26,true);
             chip=Txt(this,"连接中",738,28,350,40,14,true,Accent);chip.TextAlign=ContentAlignment.MiddleRight;chip.Anchor=RightTop;
             message=Txt(this,"",232,692,858,32,13,false,Muted);message.Anchor=AnchorStyles.Bottom|AnchorStyles.Left|AnchorStyles.Right;
@@ -197,16 +209,26 @@ namespace Norain {
             timer.Tick+=async(s,e)=>await RefreshState();
             Shown+=async(s,e)=>{
                 try{
+                    if(Program.Restore=="tray")Hide();
                     var view=await host.Start();if(closing)return;
-                    for(int i=0;i<3;i++){tabs[i]=view.Pages[i];nav[i].Text="          "+tabs[i];}
+                    networkSwitcher.Enabled=true;
+                    ShowCoreVersion(view);
+                    if(view.DesktopReconnect)RefreshPreference();
+                    else retryStatus.Text="当前核心未声明支持重连设置。请升级核心后再使用这些选项。";
+                    for(int i=0;i<tabs.Length;i++){tabs[i]=view.Pages[i];nav[i].Text="          "+tabs[i];}
                     for(int i=0;i<mode.Items.Count;i++)mode.Items[i]=view.Modes[i];
-                    try{login.Checked=(await host.Request(new{Action="startup",Name="status"})).Message=="on";login.Enabled=true;}
+#if UITEST
+                    // Isolated UI tests never inspect or change HKCU.
+                    login.Enabled=false;
+#else
+                    if(host.IsPrimary)try{login.Checked=(await host.Request(new{Action="startup",Name="status"})).Message=="on";login.Enabled=true;}
                     catch(Exception err){Note(err.Message,true);}
-                    await RefreshState();timer.Start();
+#endif
+                    await RefreshState();if(closing)return;timer.Start();
 #if UITEST
                     await CapturePages();
 #endif
-                }catch(Exception ex){if(!closing){MessageBox.Show(this,ex.Message,"Norain");Quit();}}
+                }catch(Exception ex){if(!closing){if(!host.CleanShutdown)Program.StartupFailure(ex.Message);Quit();}}
             };
         }
         async Task RefreshState(){
@@ -220,9 +242,12 @@ namespace Norain {
                 health.Text=state==null?"●   等待入网":"●   节点运行中";
                 chip.Text=state==null?"尚未加入网络":state.Badge;
                 UpdateNetwork();UpdateProxy();UpdateFiles();UpdateTray();
-                if(clearAt<DateTime.Now)message.Text="";
+                if(clearAt<DateTime.Now){
+                    message.ForeColor=Red;
+                    message.Text=state!=null&&!string.IsNullOrEmpty(state.ProxyPreferenceError)?"代理设置异常，请在“网络代理”中查看原因。":"";
+                }
             }catch(Exception ex){if(!closing){health.Text="●   已断开";Note(ex.Message,true);if(host.Ended){
-                if(state==null&&ex.Message!="本机节点已结束")MessageBox.Show(this,ex.Message,"Norain 启动失败");
+                if(state==null&&!host.CleanShutdown)Program.StartupFailure(ex.Message);
                 Quit();
             }}}
             finally{refreshing=false;}

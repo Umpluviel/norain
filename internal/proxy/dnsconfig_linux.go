@@ -3,6 +3,7 @@
 package proxy
 
 import (
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -11,26 +12,25 @@ import (
 )
 
 // On systems without systemd-resolved leave the system resolver untouched.
-func ConfigureDNS(iface, dns string) (func() error, error) {
+func ConfigureDNS(_ string, iface, dns string) (func() error, error) {
 	if _, err := exec.LookPath("resolvectl"); err != nil {
 		return nil, nil
 	}
 	if _, err := command("resolvectl", "status"); err != nil {
 		return nil, nil
 	}
-	if _, err := command("resolvectl", "dns", iface, dns); err != nil {
+	dev, err := net.InterfaceByName(iface)
+	if err != nil {
 		return nil, err
 	}
-	undo := func() error { _, err := command("resolvectl", "revert", iface); return err }
-	if _, err := command("resolvectl", "domain", iface, "~."); err != nil {
-		return undo, err
-	}
-	return undo, nil
+	return configureResolved(*dev, dns, command)
 }
-func CleanDNS(string) {}
 
-// LocalDNS lists the host's current resolvers from /etc/resolv.conf.
-func LocalDNS(index int) []netip.Addr {
+// systemd-resolved discards per-link settings when the nonpersistent TUN
+// disappears, including after a crash. Never modify a reused interface name.
+func RecoverDNS(string, string) error { return nil }
+
+func interfaceDNS(index int) []netip.Addr {
 	if text, err := command("resolvectl", "dns", strconv.Itoa(index)); err == nil {
 		var list []netip.Addr
 		for _, field := range strings.Fields(text) {
@@ -41,6 +41,14 @@ func LocalDNS(index int) []netip.Addr {
 		if len(list) > 0 {
 			return list
 		}
+	}
+	return nil
+}
+
+// LocalDNS lists the host's current resolvers from /etc/resolv.conf.
+func LocalDNS(index int) []netip.Addr {
+	if list := interfaceDNS(index); len(list) != 0 {
+		return list
 	}
 	b, err := os.ReadFile("/etc/resolv.conf")
 	if err == nil {

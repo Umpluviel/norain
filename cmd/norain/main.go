@@ -21,6 +21,7 @@ import (
 	"norain.local/norain/internal/app"
 	"norain.local/norain/internal/identity"
 	"norain.local/norain/internal/network"
+	"norain.local/norain/internal/resourceguard"
 )
 
 func main() {
@@ -47,9 +48,17 @@ func (d profile) keys() (identity.Keys, error) {
 func (d profile) read() (identity.Roster, error) {
 	r, e := identity.Read[identity.Roster](d.path("network.nri"))
 	if e != nil {
+		if os.IsNotExist(e) {
+			if _, err := os.Lstat(d.path(membershipFile)); !os.IsNotExist(err) {
+				return r, errors.New("已有成员版本记录但缺少 network.nri，请恢复最新签名成员表")
+			}
+		}
 		return r, e
 	}
-	return r, r.Verify(r.Owner())
+	if e = r.Verify(r.Owner()); e != nil {
+		return r, e
+	}
+	return r, d.checkMembership(r)
 }
 
 // Serialize membership writes across CLI processes and a running node.
@@ -81,7 +90,10 @@ func (d profile) save(r identity.Roster) error {
 	} else if e = r.Verify(r.Owner()); e != nil {
 		return e
 	}
-	return identity.Write(d.path("network.nri"), r)
+	if e = identity.Write(d.path("network.nri"), r); e != nil {
+		return e
+	}
+	return d.rememberMembership(r)
 }
 
 func show(r identity.Roster) {
@@ -127,21 +139,11 @@ func (d profile) RecordLeave(next identity.Roster) error {
 	})
 }
 
-func defaultProfile() string {
-	if exe, err := os.Executable(); err == nil {
-		if b, err := os.ReadFile(filepath.Join(filepath.Dir(exe), "norain.profile")); err == nil {
-			if v := strings.TrimSpace(string(b)); filepath.IsAbs(v) {
-				return v
-			}
-		}
-	}
-	return ".norain"
-}
-
 func run(ctx context.Context, args []string) error {
 	f := flag.NewFlagSet("norain3", flag.ContinueOnError)
 	showVersion := f.Bool("version", false, "显示程序版本")
-	dir := f.String("dir", defaultProfile(), "device state directory")
+	dir := f.String("dir", "", "device state directory")
+	networkName := f.String("network", "default", "独立网络名称")
 	f.Usage = func() { fmt.Println(usage) }
 	if e := f.Parse(args); e != nil {
 		if errors.Is(e, flag.ErrHelp) {
@@ -149,7 +151,6 @@ func run(ctx context.Context, args []string) error {
 		}
 		return e
 	}
-	d := profile(*dir)
 	args = f.Args()
 	if *showVersion || len(args) == 1 && args[0] == "version" {
 		fmt.Println("Norain " + version)
@@ -167,7 +168,43 @@ func run(ctx context.Context, args []string) error {
 		fmt.Println(usage)
 		return nil
 	}
+	explicit := false
+	f.Visit(func(opt *flag.Flag) {
+		if opt.Name == "dir" {
+			explicit = true
+		}
+	})
+	d := profile(*dir)
+	if !explicit {
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		d, err = installedProfile(filepath.Dir(exe))
+		if err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(string(d)) == "" {
+		return errors.New("配置目录不能为空")
+	}
+	if *networkName == "" {
+		return errors.New("网络名称不能为空")
+	}
+	if args[0] == "networks" {
+		if *networkName != "default" {
+			return errors.New("请在主配置目录管理网络列表")
+		}
+		return d.networks(ctx, args[1:])
+	}
+	selected, err := d.selectNetwork(*networkName)
+	if err != nil {
+		return err
+	}
+	d = selected
 	switch args[0] {
+	case "upgrade":
+		return d.upgrade(args[1:], os.Stdout)
 	case "start":
 		return d.background(args[1:])
 	case "startup":
@@ -264,6 +301,9 @@ func (d profile) manage(op string, args []string) error {
 		if !os.IsNotExist(e) || (op != "create" && op != "request") {
 			return e
 		}
+		if e = d.canInitialize(); e != nil {
+			return e
+		}
 		k, e = identity.Generate(*name, *address)
 		if e != nil {
 			return e
@@ -346,13 +386,46 @@ func (s snapshot) print() {
 		if !p.LastICE.IsZero() {
 			last = p.LastICE.Local().Format(time.RFC3339)
 		}
-		fmt.Printf("  %-12s %-12s control=%t path=%s ready=%v stun=%v lastICE=%s directBytes=%d relayBytes=%d %s %s\n", p.Name, p.IP, p.Control, p.Path, p.Candidates, p.STUN, last, p.DirectBytes, p.RelayBytes, p.Reason, p.Diagnostic)
+		control := p.ControlState
+		if p.Negotiation != "" {
+			control += fmt.Sprintf(" negotiation=%s peer=%s protocol=%d source=%s", p.Negotiation, p.ProgramVersion, p.ProtocolVersion, p.ControlSource)
+		}
+		if !p.NextControlRetry.IsZero() {
+			control += " retry=" + p.NextControlRetry.Local().Format(time.RFC3339)
+		}
+		if p.ControlError != "" {
+			control += " " + p.ControlError
+		}
+		fmt.Printf("  %-12s %-12s control=%t path=%s ready=%v stun=%v lastICE=%s directBytes=%d relayBytes=%d %s %s %s\n", p.Name, p.IP, p.Control, p.Path, p.Candidates, p.STUN, last, p.DirectBytes, p.RelayBytes, p.Reason, p.Diagnostic, control)
 	}
 }
 
+// Only the desktop that won the instance lock may initialize this setting.
+// Attaching to a CLI node must leave the CLI's retry policy alone.
+func (d profile) initDesktop() error {
+	path := d.path("desktop-reconnect")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if os.IsExist(err) {
+		b, err := os.ReadFile(path)
+		if err != nil || (string(b) != "on" && string(b) != "off") {
+			return errors.New("无法读取 desktop-reconnect，请检查重连设置")
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString("off")
+	return errors.Join(err, f.Close())
+}
+
 func (d profile) up(ctx context.Context, args []string, desktop bool) error {
+	if err := d.checkParentLock(); err != nil {
+		return err
+	}
 	f := flag.NewFlagSet("up", flag.ContinueOnError)
 	var o network.Options
+	o.ProgramVersion = version
 	f.BoolVar(&o.System, "tun", false, "use system TUN")
 	f.StringVar(&o.TunName, "tun-name", "", "virtual network interface name (default norain3)")
 	f.BoolVar(&o.Loopback, "loopback", false, "restrict ICE candidates to loopback")
@@ -379,6 +452,9 @@ func (d profile) up(ctx context.Context, args []string, desktop bool) error {
 	if *stuns != "" {
 		o.STUN = strings.Split(*stuns, ",")
 	}
+	if e := resourceguard.ValidateListeners(o.UDP, o.Relay, o.STUN); e != nil {
+		return e
+	}
 	var ip netip.Addr
 	if *target != "" {
 		var e error
@@ -387,11 +463,21 @@ func (d profile) up(ctx context.Context, args []string, desktop bool) error {
 			return errors.New("-ping 需要用户态模式和有效的虚拟 IPv4 地址")
 		}
 	}
-	admin, e := d.local()
+	admin, e := d.openControl(desktop)
 	if e != nil {
 		return e
 	}
 	defer admin.close()
+	if err := d.checkParentLock(); err != nil {
+		return err
+	}
+	if o.System {
+		lease, err := resourceguard.AcquireSystem(o.TunName)
+		if err != nil {
+			return err
+		}
+		defer lease.Close()
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go func() {
@@ -417,6 +503,9 @@ func (d profile) up(ctx context.Context, args []string, desktop bool) error {
 		}
 		k, e := d.keys()
 		if e != nil {
+			return e
+		}
+		if e = d.pinMembership(r); e != nil {
 			return e
 		}
 		if _, ok := r.Find(k.Device.ID()); !ok {
@@ -449,6 +538,14 @@ func (d profile) up(ctx context.Context, args []string, desktop bool) error {
 }
 
 func (d profile) serve(ctx context.Context, k identity.Keys, r identity.Roster, o network.Options, ip netip.Addr, admin *admin) (ret error) {
+	o.ControlRetry = func() (bool, bool) {
+		b, err := os.ReadFile(d.path("desktop-reconnect"))
+		manual := os.Remove(d.path("desktop-retry")) == nil
+		if os.IsNotExist(err) {
+			return true, manual
+		} // CLI-only profile
+		return string(b) == "on", manual
+	}
 	n, e := network.Start(ctx, k, r, o)
 	if e != nil {
 		return e
@@ -469,6 +566,7 @@ func (d profile) serve(ctx context.Context, k identity.Keys, r identity.Roster, 
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
 	defer os.Remove(d.path("status.json"))
+	var lastWarning time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -480,6 +578,9 @@ func (d profile) serve(ctx context.Context, k identity.Keys, r identity.Roster, 
 			if e != nil {
 				return e
 			}
+			if next.Version < r.Version || next.Version == r.Version && !bytes.Equal(next.Signature, r.Signature) {
+				return errors.New("运行期间成员表倒退或同版本内容冲突，已停止节点")
+			}
 			if next.Version > r.Version {
 				if e = next.Verify(r.Owner()); e != nil {
 					return e
@@ -489,7 +590,12 @@ func (d profile) serve(ctx context.Context, k identity.Keys, r identity.Roster, 
 			snap := snapshot{now, n.Tunnel.IP, r.Version, n.Status()}
 			snap.print()
 			if e = identity.Write(d.path("status.json"), snap); e != nil {
-				return e
+				// status.json is a derived display cache. A read lock should
+				// never tear down a tunnel, proxy lease or live transfer.
+				if now.Sub(lastWarning) >= time.Minute {
+					fmt.Fprintln(os.Stderr, "状态缓存写入失败，将于下次刷新重试", e)
+					lastWarning = now
+				}
 			}
 			for _, s := range snap.Peers {
 				if ip == s.IP && s.Path != "unreachable" {

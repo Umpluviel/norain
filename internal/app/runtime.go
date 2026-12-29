@@ -19,6 +19,7 @@ import (
 	"norain.local/norain/internal/identity"
 	"norain.local/norain/internal/network"
 	"norain.local/norain/internal/proxy"
+	"norain.local/norain/internal/resourceguard"
 	"norain.local/norain/internal/transfer"
 )
 
@@ -37,6 +38,7 @@ type ExitView struct {
 	Checked                          time.Time
 }
 type Snapshot struct {
+	ProxyPreferenceError                                                string
 	FirewallError                                                       string
 	SelectedExit, SelectionReason, PhysicalInterface                    string
 	AutomaticExit                                                       bool
@@ -65,30 +67,35 @@ type record struct {
 	state string
 }
 type Runtime struct {
-	selection         *selector
-	physicalInterface string
-	bypassError       string
-	exitID            string
-	family            string
-	dnsRestore        func() error
-	membership        Membership
-	ctx               context.Context
-	cancel            context.CancelFunc
-	node              *network.Node
-	r                 identity.Roster
-	me                identity.Member
-	clients           map[string]*http.Client
-	api               *http.Server
-	files             *transfer.Manager
-	provider          *proxy.Provider
-	mu                sync.RWMutex
-	exits             map[string]record
-	busy              map[string]bool
-	change            sync.Mutex
-	engine            *proxy.Engine
-	routes            *proxy.RouteSet
-	restoreProxy      func() error
-	rules, mode       string
+	selection            *selector
+	physicalInterface    string
+	bypassError          string
+	exitID               string
+	family               string
+	dir                  string
+	dnsRestore           func() error
+	membership           Membership
+	ctx                  context.Context
+	cancel               context.CancelFunc
+	node                 *network.Node
+	r                    identity.Roster
+	me                   identity.Member
+	clients              map[string]*http.Client
+	api                  *http.Server
+	files                *transfer.Manager
+	provider             *proxy.Provider
+	mu                   sync.RWMutex
+	exits                map[string]record
+	busy                 map[string]bool
+	change               sync.Mutex
+	preferenceOverridden bool
+	preferenceError      string
+	engine               *proxy.Engine
+	routes               *proxy.RouteSet
+	capture              *resourceguard.Lease
+	restoreProxy         func() error
+	rules, mode          string
+	ruleBindings         map[string]string
 }
 
 func New(ctx context.Context, n *network.Node, r identity.Roster, dir string) (*Runtime, error) {
@@ -102,13 +109,16 @@ type Membership interface {
 }
 
 func NewWithMembership(ctx context.Context, n *network.Node, r identity.Roster, dir string, membership Membership) (*Runtime, error) {
-	// Clear stale policy entries left by a crashed instance.
+	// Only a system-mode node holding the installation's exclusive lease
+	// can recover system state. Do not touch a different profile's changes.
 	if n.Tunnel.Net == nil {
-		proxy.CleanDNS(n.Tunnel.Name)
+		if err := errors.Join(proxy.RecoverDNS(dir, n.Tunnel.Name), proxy.RecoverRoutes(dir, n.Tunnel.Name), proxy.RecoverManualProxy(dir)); err != nil {
+			return nil, fmt.Errorf("上次代理退出未能完整恢复，请先核对系统设置: %w", err)
+		}
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	me, _ := r.ByIP(n.Tunnel.IP)
-	a := &Runtime{ctx: ctx, cancel: cancel, node: n, r: r, me: me, clients: map[string]*http.Client{}, exits: map[string]record{}, busy: map[string]bool{}}
+	a := &Runtime{ctx: ctx, cancel: cancel, node: n, r: r, me: me, dir: dir, clients: map[string]*http.Client{}, exits: map[string]record{}, busy: map[string]bool{}}
 	ok := false
 	defer func() {
 		if !ok {
@@ -140,6 +150,7 @@ func NewWithMembership(ctx context.Context, n *network.Node, r identity.Roster, 
 	a.files.Start()
 	go a.discover()
 	ok = true
+	go a.restorePreference()
 	return a, nil
 }
 func (a *Runtime) Close() error {
@@ -149,6 +160,9 @@ func (a *Runtime) Close() error {
 	e := a.stopProxy()
 	if a.provider != nil {
 		a.provider.Close()
+		if msg := a.provider.FirewallError(); msg != "" {
+			e = errors.Join(e, errors.New(msg))
+		}
 	}
 	if a.api != nil {
 		a.api.Close()
@@ -320,6 +334,7 @@ func (a *Runtime) state() Snapshot {
 		s.ProxyStats = a.engine.Stats()
 	}
 	s.SystemProxyPaused = a.restoreProxy != nil
+	s.ProxyPreferenceError = a.preferenceError
 	s.FirewallError = a.provider.FirewallError()
 	s.BypassError = a.bypassError
 	s.Family = a.family
@@ -354,6 +369,11 @@ func (a *Runtime) state() Snapshot {
 	} else if m, ok := a.memberByName(a.exitID); ok {
 		s.SelectedExit = m.Name
 		s.SelectionReason = "手动固定出口"
+		if _, ready := a.lookup(a.exitID); !ready {
+			s.SelectionReason = "固定出口离线或授权不可用，需代理的流量已阻止"
+		}
+	} else if a.exitID != "" {
+		s.SelectionReason = "原出口已不在成员表，需代理的流量已阻止"
 	}
 	return s
 }
@@ -368,15 +388,26 @@ func (a *Runtime) stopProxy() error {
 	}
 	if a.dnsRestore != nil {
 		if err := a.dnsRestore(); err != nil {
-			return errors.Join(restoreErr, err)
+			restoreErr = errors.Join(restoreErr, err)
+		} else {
+			a.dnsRestore = nil
 		}
-		a.dnsRestore = nil
 	}
 	if a.routes != nil {
 		if e := a.routes.Close(); e != nil {
-			return errors.Join(e, restoreErr)
+			restoreErr = errors.Join(restoreErr, e)
+		} else {
+			a.routes = nil
 		}
-		a.routes = nil
+	}
+	// Keep the engine serving any still-captured traffic until a successful
+	// retry, but never retain it after the enclosing node has been cancelled.
+	if (a.dnsRestore != nil || a.routes != nil) && a.ctx.Err() == nil {
+		return restoreErr
+	}
+	if a.capture != nil {
+		restoreErr = errors.Join(restoreErr, a.capture.Close())
+		a.capture = nil
 	}
 	if a.engine != nil {
 		a.engine.Close()
@@ -395,18 +426,47 @@ func (a *Runtime) stopProxy() error {
 	a.bypassError = ""
 	a.exitID = ""
 	a.rules = ""
+	a.ruleBindings = nil
 	a.family = ""
 	return restoreErr
 }
-func (a *Runtime) use(q Request) error {
+
+// The text of a custom rule stays readable. Store device IDs separately,
+// and preserve a blocked rule in its original position after a revocation.
+func (a *Runtime) bindRules(policy proxy.Policy, selected string, saved *proxyPreference) map[string]string {
+	bindings := map[string]string{}
+	for i, r := range policy.Rules {
+		switch r.Action {
+		case "PROXY":
+			policy.Rules[i].Action = selected
+		case proxy.Direct, proxy.Reject, fastest, selected:
+		default:
+			name := r.Action
+			if saved != nil && saved.RuleBindings[name] != "" {
+				name = saved.RuleBindings[name]
+			}
+			m, found := a.memberByName(name)
+			if !found {
+				policy.Rules[i].Action = "@unavailable"
+				continue
+			}
+			policy.Rules[i].Action = m.ID()
+			bindings[r.Action] = m.ID()
+		}
+	}
+	return bindings
+}
+
+func (a *Runtime) use(q Request, saved *proxyPreference) error {
+	restoring := saved != nil
 	if a.node.Tunnel.Net != nil {
 		return errors.New("使用代理需要系统 TUN，请先以 up -tun 启动")
 	}
 	if a.engine != nil {
 		return errors.New("请先停止当前代理策略")
 	}
-	if a.restoreProxy != nil {
-		return errors.New("请先重试停止代理，恢复上次的系统代理设置")
+	if a.restoreProxy != nil || a.routes != nil || a.dnsRestore != nil {
+		return errors.New("请先重试停止代理，恢复上次的系统设置")
 	}
 	if q.Mode == "" {
 		q.Mode = "global"
@@ -417,71 +477,35 @@ func (a *Runtime) use(q Request) error {
 		var ok bool
 		x, ok = a.lookup(q.Peer)
 		if !ok {
-			return errors.New("所选出口未授权或离线")
+			if !restoring {
+				return errors.New("所选出口未授权或离线")
+			}
+			// Restore the policy before discovery. No grant is manufactured:
+			// every proxied flow must pass lookup again when it is opened.
+			x.ID = "@unavailable"
+			if m, found := a.memberByName(q.Peer); found {
+				x.ID = m.ID()
+			}
 		}
-	}
-	text := strings.TrimSpace(q.Rules)
-	switch q.Mode {
-	case "auto", "enhanced":
-	case "global":
-		text = "MATCH," + x.ID
-	case "include", "exclude":
-		if text == "" {
-			return errors.New("请填写分流规则")
-		}
-		if q.Mode == "include" {
-			text += "\nMATCH,DIRECT"
-		} else {
-			text += "\nMATCH," + x.ID
-		}
-	case "custom":
-	default:
-		return errors.New("无效的代理模式")
 	}
 	valid := func(s string) bool {
-		if s == "PROXY" || auto && s == fastest {
+		if s == "PROXY" || auto && s == fastest || restoring && s == x.ID {
 			return true
+		}
+		if restoring {
+			return s != ""
 		}
 		_, ok := a.lookup(s)
 		return ok
 	}
-	var policy proxy.Policy
-	var e error
-	if q.Mode == "enhanced" {
-		policy, e = proxy.Enhanced(text, x.ID)
-	} else if q.Mode == "auto" {
-		policy, e = proxy.Automatic(text, x.ID, valid)
-	} else {
-		policy, e = proxy.Parse(text, valid)
-	}
+	policy, text, e := proxyPolicy(q, x.ID, valid)
 	if e != nil {
 		return e
 	}
-	// Resolve names once. A newly enrolled device cannot inherit a rule by
-	// reusing an older device's name or virtual IP.
-	for i, r := range policy.Rules {
-		if r.Action == "PROXY" {
-			policy.Rules[i].Action = x.ID
-			continue
-		}
-		if r.Action != proxy.Direct && r.Action != proxy.Reject && r.Action != fastest {
-			m, _ := a.memberByName(r.Action)
-			policy.Rules[i].Action = m.ID()
-		}
-	}
-	var capture []netip.Prefix
-	for _, v := range q.Capture {
-		p, e := netip.ParsePrefix(v)
-		if e != nil {
-			return e
-		}
-		capture = append(capture, p)
-	}
-	if q.Family != "" && q.Family != "auto" && q.Family != "both" && q.Family != "4" && q.Family != "6" {
-		return errors.New("地址族可选 auto / both / 4 / 6")
-	}
-	if q.Family != "" && len(capture) > 0 {
-		return errors.New("不能同时指定 -family 和 -capture")
+	bindings := a.bindRules(policy, x.ID, saved)
+	capture, e := proxyCapture(q)
+	if e != nil {
+		return e
 	}
 	var exclude []netip.Addr
 	for _, m := range a.r.Members {
@@ -508,11 +532,13 @@ func (a *Runtime) use(q Request) error {
 	var selector *selector
 	if auto {
 		selector = newSelector()
-		ctx, cancel := context.WithTimeout(a.ctx, 15*time.Second)
-		selector.refresh(ctx, a)
-		cancel()
-		if len(selector.rank(a.available())) == 0 {
-			return errors.New("所有授权出口均未通过测速，未启用代理")
+		if !restoring {
+			ctx, cancel := context.WithTimeout(a.ctx, 15*time.Second)
+			selector.refresh(ctx, a)
+			cancel()
+			if len(selector.rank(a.available())) == 0 {
+				return errors.New("所有授权出口均未通过测速，未启用代理")
+			}
 		}
 		selected = func(ctx context.Context, proto, target string) (net.Conn, error) {
 			return selector.dial(ctx, a, proto, target)
@@ -520,7 +546,11 @@ func (a *Runtime) use(q Request) error {
 	} else {
 		// Fixed exit is also the remote-DNS/dial path for this connection mode.
 		selected = func(ctx context.Context, proto, target string) (net.Conn, error) {
-			return x.Dial(ctx, a.node.Tunnel, proto, target)
+			current, ok := a.lookup(x.ID)
+			if !ok {
+				return nil, errors.New("固定出口离线或授权已撤销，未转直连")
+			}
+			return current.Dial(ctx, a.node.Tunnel, proto, target)
 		}
 	}
 	engine, e := proxy.RunSelected(a.ctx, a.node.Tunnel, policy, a.lookup, proxy.Egress(q.Interface, nil), selected)
@@ -528,33 +558,42 @@ func (a *Runtime) use(q Request) error {
 		return e
 	}
 	servers := proxy.LocalDNS(dev.Index)
-	a.provider.SetCapture(q.Interface, servers)
-	routes, e := proxy.InstallRoutes(q.Interface, a.node.Tunnel.Name, exclude, capture)
+	// Check the catalog before publishing. Legacy neighbors cannot pin
+	// their sockets to an underlay when another network takes over routing.
+	if guard, ok := a.membership.(interface{ CheckCapturePeers() error }); ok {
+		if e = guard.CheckCapturePeers(); e != nil {
+			engine.Close()
+			return e
+		}
+	}
+	a.capture, e = resourceguard.AcquireCapture(dev)
 	if e != nil {
-		a.provider.SetCapture("", nil)
 		engine.Close()
 		return e
 	}
+	a.provider.SetCapture(q.Interface, servers)
 	a.engine = engine
-	a.routes = routes
-	// DNS goes through TUN: point the interface resolver at a virtual address
-	// and rank it ahead of the physical adapter. Direct names are resolved by
-	// the host's own resolvers, proxied names at the exit.
+	a.routes, e = proxy.InstallRoutes(a.dir, q.Interface, a.node.Tunnel.Name, exclude, capture)
+	if e != nil {
+		return errors.Join(e, a.stopProxy())
+	}
+	// Direct names use the original resolvers. Proxied names resolve at the exit.
 	if dns.IsValid() {
 		engine.SetDNS(dns, servers, proxy.LocalDial(q.Interface))
-		a.dnsRestore, e = proxy.ConfigureDNS(a.node.Tunnel.Name, dns.String())
+		a.dnsRestore, e = proxy.ConfigureDNS(a.dir, a.node.Tunnel.Name, dns.String())
 		if e != nil {
 			return errors.Join(e, a.stopProxy())
 		}
 	}
 	a.syncBypass(a.node.Status())
 	if q.PauseSystemProxy {
-		a.restoreProxy, e = proxy.PauseManualProxy()
+		a.restoreProxy, e = proxy.PauseManualProxy(a.dir)
 		if e != nil {
 			return errors.Join(e, a.stopProxy())
 		}
 	}
 	a.rules = text
+	a.ruleBindings = bindings
 	a.mode = q.Mode
 	a.family = family
 	a.exitID = x.ID
@@ -639,8 +678,28 @@ func (a *Runtime) Do(ctx context.Context, q Request) (Reply, error) {
 		return out, a.provider.Configure(q.Port, q.Name, q.Interface, ids, q.Public)
 	case "withdraw":
 		return out, a.provider.Configure(0, "", "", nil, proxy.Public{})
+	case "restore-upgrade":
+		return out, a.restoreUpgrade(q)
 	case "use":
-		return out, a.use(q)
+		a.preferenceOverridden = true
+		if err := ValidateProxyPreference(a.dir); err != nil {
+			return out, err
+		}
+		if err := a.use(q, nil); err != nil {
+			return out, err
+		}
+		q.Mode = a.mode
+		if a.selection == nil {
+			// Pin a fixed exit by its device ID so a new member cannot
+			// inherit the saved target solely by reusing a name or IP.
+			q.Peer = a.exitID
+		}
+		if err := a.savePreference(q); err != nil {
+			a.preferenceError = err.Error()
+			return out, errors.Join(err, a.stopProxy())
+		}
+		a.preferenceError = ""
+		return out, nil
 	case "rules":
 		if a.mode != "enhanced" || a.engine == nil {
 			return out, errors.New("仅增强自动分流支持在线更新优先规则")
@@ -649,11 +708,23 @@ func (a *Runtime) Do(ctx context.Context, q Request) (Reply, error) {
 		if err != nil {
 			return out, err
 		}
+		if err := a.saveRules(q.Rules); err != nil {
+			a.preferenceError = err.Error()
+			return out, err
+		}
+		a.preferenceError = ""
 		a.engine.UpdatePolicy(p)
 		a.rules = q.Rules
 		return out, nil
 	case "stop":
-		return out, a.stopProxy()
+		a.preferenceOverridden = true
+		err := a.stopProxy()
+		if saveErr := a.clearPreference(); saveErr != nil {
+			a.preferenceError = saveErr.Error()
+			return out, errors.Join(err, saveErr)
+		}
+		a.preferenceError = ""
+		return out, err
 	default:
 		return out, errors.New("未知操作")
 	}

@@ -222,5 +222,40 @@ func TestSharedTUN(t *testing.T) {
 	if e = b.Tunnel.Ping(a.Tunnel.IP, time.Second); e != nil {
 		t.Fatal(e)
 	}
+	checkCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	stream, err := x.Dial(checkCtx, b.Tunnel, "tcp", "198.51.100.3:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	if e = p.Configure(0, "", "", nil, Public{}); e != nil {
+		t.Fatal(e)
+	}
+	stream.SetReadDeadline(time.Now().Add(time.Second))
+	_, err = stream.Read(make([]byte, 1))
+	if netErr, ok := err.(net.Error); err == nil || (ok && netErr.Timeout()) {
+		t.Fatal("withdrawal retained stream", err)
+	}
+	if old, err := x.Dial(checkCtx, b.Tunnel, "tcp", "198.51.100.3:443"); err == nil {
+		old.Close()
+		t.Fatal("withdrawn port accepted traffic")
+	}
+	if e = p.Configure(1080, "exit", "", []string{k2.Device.ID()}, Public{}); e != nil {
+		t.Fatal(e)
+	}
+	if grant, ok := p.Advertise(k2.Device.ID()); !ok || grant.Grant == x.Grant {
+		t.Fatal("reissued exit credential reused")
+	} else {
+		if old, err := x.Dial(checkCtx, b.Tunnel, "tcp", "198.51.100.3:443"); err == nil {
+			old.Close()
+			t.Fatal("old grant reused after reissue")
+		}
+		fresh, err := grant.Dial(checkCtx, b.Tunnel, "tcp", "198.51.100.3:443")
+		if err != nil {
+			t.Fatal(err)
+		}
+		fresh.Close()
+	}
 	t.Log(engine.Stats())
 }

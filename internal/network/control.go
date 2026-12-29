@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
@@ -15,12 +16,15 @@ import (
 
 	"norain.local/norain/internal/identity"
 	"norain.local/norain/internal/network/physical"
+	"norain.local/norain/internal/resourceguard"
 )
 
 type hello struct {
-	Peers []netip.Addr
-	STUN  []string
-	TURN  grant
+	Peers     []netip.Addr
+	STUN      []string
+	TURN      grant
+	Offer     json.RawMessage `json:",omitempty"`
+	Endpoints json.RawMessage `json:",omitempty"`
 }
 
 type message struct {
@@ -30,13 +34,18 @@ type message struct {
 }
 
 type link struct {
-	remote netip.Addr
-	peer   netip.Addr
-	ws     *websocket.Conn
-	out    chan message
-	stop   chan struct{}
-	hello  hello
-	health map[string]*health
+	remote     netip.Addr
+	peer       netip.Addr
+	ws         *websocket.Conn
+	out        chan message
+	stop       chan struct{}
+	hello      hello
+	health     map[string]*health
+	source     string
+	agreed     agreement
+	nextHints  time.Time
+	nextAccept time.Time
+	advertised *endpointHint
 }
 
 func (l *link) send(m message) {
@@ -57,7 +66,7 @@ func (n *Node) tlsConfig(peer *identity.Member) *tls.Config {
 		cfg.ServerName = "norain.invalid"
 		cfg.VerifyConnection = func(cs tls.ConnectionState) error {
 			if !bytes.Equal(cs.PeerCertificates[0].Raw, peer.Cert) {
-				return errors.New("unexpected peer certificate")
+				return errUnexpectedPeer
 			}
 			return nil
 		}
@@ -79,7 +88,7 @@ func (n *Node) serve(ln net.Listener) {
 		leaf := c.Request().TLS.PeerCertificates[0]
 		for _, m := range n.roster.Members {
 			if bytes.Equal(m.Cert, leaf.Raw) && m.IP != n.me.IP {
-				n.communicate(m.IP, c)
+				n.communicate(m.IP, c, "inbound", netip.Addr{})
 				return
 			}
 		}
@@ -94,41 +103,90 @@ func (n *Node) serve(ln net.Listener) {
 	}
 }
 
-func (n *Node) SetPhysical(dev *net.Interface) { n.physical.Store(dev) }
-func (n *Node) dialer(addr string) *net.Dialer {
-	d := new(net.Dialer)
-	if dev := n.physical.Load(); dev != nil {
-		if ap, e := netip.ParseAddrPort(addr); e == nil {
-			physical.Bind(d, dev, ap.Addr().Is4())
-		}
+func (n *Node) SetPhysical(dev *net.Interface) {
+	old := n.physical.Swap(dev)
+	if (old == nil) != (dev == nil) || old != nil && (old.Index != dev.Index || old.Name != dev.Name) {
+		n.routeChanged.Store(true)
 	}
-	return d
 }
-func (n *Node) dial(m identity.Member) {
-	ctx, cancel := context.WithTimeout(n.ctx, 4*time.Second)
-	defer cancel()
-	cfg, e := websocket.NewConfig("wss://"+m.Address+"/mesh", "https://norain.invalid/")
-	if e != nil {
-		return
-	}
-	cfg.TlsConfig = n.tlsConfig(&m)
-	cfg.Dialer = n.dialer(m.Address)
-	c, e := cfg.DialContext(ctx)
-	if e != nil {
-		n.post(func() {
-			if n.links[m.IP] == nil {
-				n.diagnostics[m.IP] = e.Error()
-			}
-		})
-		return
-	}
-	defer c.Close()
-	n.communicate(m.IP, c)
+func (n *Node) dialer(addr string) (*net.Dialer, error) {
+	return n.boundDialer(addr, physical.Route, resourceguard.CaptureInterface)
 }
 
-func (n *Node) communicate(peer netip.Addr, c *websocket.Conn) {
+// Decide once per control connection or STUN probe. Do not cache another
+// process's lease or route across redials, sleep or interface changes.
+func (n *Node) boundDialer(addr string, route func(netip.AddrPort, string) (*net.Interface, bool, error), capture func() (*net.Interface, error)) (*net.Dialer, error) {
+	ap, err := netip.ParseAddrPort(addr)
+	if err != nil || !identity.ValidAddress(addr) {
+		return nil, errors.New("无效的物理控制地址")
+	}
+	d := new(net.Dialer)
+	if ap.Addr().IsLoopback() {
+		return d, nil
+	}
+	if !n.allowed(ap.Addr()) {
+		return nil, errors.New("禁止向网内或测试范围外地址发送控制流量")
+	}
+	dev := n.physical.Load()
+	if dev == nil {
+		// Resolve before checking the lease. The route may already point to
+		// the other node's TUN; physical.Route rejects that source. A later
+		// capture cannot reroute a socket pinned to the original device.
+		selected, onLink, routeErr := route(ap, n.opt.TunName)
+		owner, err := capture()
+		if err != nil {
+			return nil, err
+		}
+		dev, err = chooseInterface(selected, onLink, routeErr, owner)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if dev == nil || dev.Index <= 0 || dev.Name == "" || dev.Flags&net.FlagUp == 0 || dev.Flags&net.FlagLoopback != 0 {
+		return nil, errors.New("无法确认控制流量的物理网卡")
+	}
+	physical.Bind(d, dev, ap.Addr().Is4())
+	return d, nil
+}
+
+// Preserve a direct LAN route on a second NIC. For everything else prefer
+// the physical device published by the capturing process.
+func chooseInterface(selected *net.Interface, onLink bool, routeErr error, owner *net.Interface) (*net.Interface, error) {
+	if owner != nil && (!onLink || routeErr != nil) {
+		return owner, nil
+	}
+	return selected, routeErr
+}
+
+func (n *Node) dial(m identity.Member, target string) error {
+	ctx, cancel := context.WithTimeout(n.ctx, 4*time.Second)
+	defer cancel()
+	cfg, e := websocket.NewConfig("wss://"+target+"/mesh", "https://norain.invalid/")
+	if e != nil {
+		return e
+	}
+	cfg.TlsConfig = n.tlsConfig(&m)
+	cfg.Dialer, e = n.dialer(target)
+	if e != nil {
+		return e
+	}
+	c, e := cfg.DialContext(ctx)
+	if e != nil {
+		return e
+	}
+	defer c.Close()
+	source := "registered"
+	if target != m.Address {
+		source = "discovered"
+	}
+	n.communicate(m.IP, c, source, netip.MustParseAddrPort(target).Addr())
+	return nil
+}
+
+func (n *Node) communicate(peer netip.Addr, c *websocket.Conn, source string, remote netip.Addr) {
 	c.MaxPayloadBytes = 512 << 10
 	l := &link{peer: peer, ws: c, out: make(chan message, 128), stop: make(chan struct{}), health: map[string]*health{}}
+	l.remote, l.source, l.agreed.state = remote, source, "pending"
 	if req := c.Request(); req != nil {
 		if ep, e := netip.ParseAddrPort(req.RemoteAddr); e == nil {
 			l.remote = ep.Addr().Unmap()
@@ -147,6 +205,7 @@ func (n *Node) communicate(peer netip.Addr, c *websocket.Conn) {
 			close(old.stop)
 		}
 		n.links[peer] = l
+		n.control[peer].connected(time.Now())
 		delete(n.diagnostics, peer)
 		l.send(message{Roster: &n.roster})
 		n.announce()
@@ -156,6 +215,14 @@ func (n *Node) communicate(peer netip.Addr, c *websocket.Conn) {
 	defer n.post(func() {
 		if n.links[peer] == l {
 			delete(n.links, peer)
+			plan := n.control[peer]
+			plan.disconnected(time.Now(), n.opt.ControlRetry != nil)
+			if l.agreed.state == "incompatible" {
+				plan.blocked, plan.incompatible = true, true
+				plan.next = time.Time{}
+				plan.reason = "双方没有共同的控制协议版本，已暂停自动重试"
+			}
+			n.scheduleControl(plan)
 			close(l.stop)
 			n.announce()
 		}
@@ -197,12 +264,21 @@ func (n *Node) announce() {
 	for ip := range n.links {
 		peers = append(peers, ip)
 	}
+	now := time.Now()
 	for ip, l := range n.links {
-		l.send(message{Hello: &hello{Peers: peers, STUN: n.opt.STUN, TURN: n.grants[ip]}})
+		h := &hello{Peers: peers, STUN: n.opt.STUN, TURN: n.grants[ip], Offer: n.offer}
+		if l.agreed.endpoints() && !now.Before(l.nextHints) {
+			h.Endpoints = n.endpointSnapshot(l.peer, now)
+			l.nextHints = now.Add(5 * time.Second)
+		}
+		l.send(message{Hello: h})
 	}
 }
 
 func (n *Node) handle(l *link, msg message) {
+	if l.agreed.state == "incompatible" {
+		return
+	}
 	switch {
 	case msg.Roster != nil:
 		r := msg.Roster
@@ -226,8 +302,23 @@ func (n *Node) handle(l *link, msg message) {
 		if h.TURN.Address != "" && !identity.ValidAddress(h.TURN.Address) {
 			return
 		}
+		if l.agreed.state == "pending" {
+			l.agreed = negotiate(h.Offer)
+			if l.agreed.state == "incompatible" {
+				l.ws.SetDeadline(time.Now())
+				// A concurrent read may reset its deadline. Close the socket
+				// explicitly without blocking the event loop on a close frame.
+				go l.ws.Close()
+				return
+			}
+		}
+		now := time.Now()
+		if l.agreed.endpoints() && len(h.Endpoints) != 0 {
+			n.acceptHints(l, h, now)
+		}
+		h.Offer, h.Endpoints = nil, nil
 		l.hello = *h
-		n.probeSTUN(l, time.Now())
+		n.probeSTUN(l, now)
 	case msg.Signal != nil:
 		n.handleSignal(l, *msg.Signal)
 	}

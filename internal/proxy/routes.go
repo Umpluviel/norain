@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"net/netip"
+	"os"
 	"os/exec"
 	"runtime"
 	"slices"
@@ -15,18 +17,22 @@ import (
 
 	child "norain.local/norain/internal/command"
 	"norain.local/norain/internal/identity"
+	"norain.local/norain/internal/resourceguard"
 )
 
 // RouteSet only deletes entries for which the corresponding add succeeded.
 // No default route, DNS server or system proxy setting is overwritten.
 type RouteSet struct {
-	dev     *net.Interface
-	capture []netip.Prefix
-	static  map[netip.Addr]bool
-	hot     map[netip.Addr]*RouteSet
-	gateway map[int]string
-	undo    [][]string
-	tunName string
+	dev            *net.Interface
+	capture        []netip.Prefix
+	static         map[netip.Addr]bool
+	hot            map[netip.Addr]*RouteSet
+	gateway        map[int]string
+	undo           []func() error
+	journal        *routeJournal
+	tunIndex       int
+	tunName        string
+	pendingCleanup bool
 }
 
 func command(args ...string) (string, error) {
@@ -38,7 +44,10 @@ func command(args ...string) (string, error) {
 	}
 	return strings.TrimSpace(string(out)), nil
 }
-func (r *RouteSet) add(args ...string) error {
+
+// Only addresses and capture routes bound to the ephemeral TUN may use this
+// helper. A physical host route or Linux rule must go through persistRoute.
+func (r *RouteSet) addTunnel(args ...string) error {
 	if _, e := command(args...); e != nil {
 		return e
 	}
@@ -56,7 +65,14 @@ func (r *RouteSet) add(args ...string) error {
 			break
 		}
 	}
-	r.undo = append(r.undo, undo)
+	r.undo = append(r.undo, func() error {
+		dev, err := net.InterfaceByName(r.tunName)
+		if err != nil || dev.Index != r.tunIndex {
+			return errRouteOwnership
+		}
+		_, err = command(undo...)
+		return err
+	})
 	return nil
 }
 func (r *RouteSet) Close() error {
@@ -68,9 +84,9 @@ func (r *RouteSet) Close() error {
 			delete(r.hot, ip)
 		}
 	}
-	var remaining [][]string
+	var remaining []func() error
 	for i := len(r.undo) - 1; i >= 0; i-- {
-		if _, e := command(r.undo[i]...); e != nil {
+		if e := r.undo[i](); e != nil {
 			errs = append(errs, e)
 			remaining = append(remaining, r.undo[i])
 		}
@@ -79,12 +95,13 @@ func (r *RouteSet) Close() error {
 	r.undo = remaining
 	return errors.Join(errs...)
 }
-func InstallRoutes(iface, tunName string, bypass []netip.Addr, capture []netip.Prefix) (*RouteSet, error) {
+func InstallRoutes(dir, iface, tunName string, bypass []netip.Addr, capture []netip.Prefix) (*RouteSet, error) {
 	dev, e := net.InterfaceByName(iface)
 	if e != nil || dev.Flags&net.FlagLoopback != 0 || strings.EqualFold(iface, tunName) || dev.Flags&net.FlagUp == 0 {
 		return nil, errors.New("请选择已连接的物理网卡")
 	}
-	if _, e = net.InterfaceByName(tunName); e != nil {
+	tun, e := net.InterfaceByName(tunName)
+	if e != nil {
 		return nil, errors.New("先使用 up -tun 启动系统网卡")
 	}
 	if len(capture) == 0 {
@@ -95,7 +112,14 @@ func InstallRoutes(iface, tunName string, bypass []netip.Addr, capture []netip.P
 			return nil, errors.New("invalid capture range")
 		}
 	}
-	r := &RouteSet{tunName: tunName, dev: dev, capture: capture, static: map[netip.Addr]bool{}, hot: map[netip.Addr]*RouteSet{}, gateway: map[int]string{}}
+	if err := resourceguard.CheckProxy(capture); err != nil {
+		return nil, err
+	}
+	journal := newRouteJournal(dir, tunName)
+	if _, err := os.Lstat(journal.path); !os.IsNotExist(err) {
+		return nil, errors.New("上次路由清理尚未完成，请检查 routes-recovery.json 并重启节点")
+	}
+	r := &RouteSet{tunName: tunName, tunIndex: tun.Index, journal: journal, dev: dev, capture: capture, static: map[netip.Addr]bool{}, hot: map[netip.Addr]*RouteSet{}, gateway: map[int]string{}}
 	for _, ip := range bypass {
 		r.static[ip] = true
 	}
@@ -127,10 +151,18 @@ func InstallRoutes(iface, tunName string, bypass []netip.Addr, capture []netip.P
 			e = errors.New("unsupported OS")
 		}
 		if e != nil {
-			return nil, errors.Join(e, r.Close())
+			return r.rollback(e)
 		}
 	}
 	return r, nil
+}
+
+// Keep the retry handle while any route installed before the failure remains.
+func (r *RouteSet) rollback(cause error) (*RouteSet, error) {
+	if err := r.Close(); err != nil {
+		return r, errors.Join(cause, err)
+	}
+	return nil, cause
 }
 
 const proxyV6 = "fd66:6e6f:7261:696e::1/128"
@@ -153,29 +185,29 @@ func (r *RouteSet) linux(family int, dev *net.Interface, dst, hosts []string) er
 		return errors.New("routing table 40663 in use")
 	}
 	if family == 6 {
-		if e = r.add("ip", fam, "addr", "add", proxyV6, "dev", r.tunName, "nodad"); e != nil {
+		if e = r.addTunnel("ip", fam, "addr", "add", proxyV6, "dev", r.tunName, "nodad"); e != nil {
 			return e
 		}
 	}
 	for _, d := range dst {
-		if e = r.add("ip", fam, "route", "add", d, "dev", r.tunName, "table", table); e != nil {
+		if e = r.addTunnel("ip", fam, "route", "add", d, "dev", r.tunName, "table", table, "proto", strconv.Itoa(200+rand.IntN(50))); e != nil {
 			return e
 		}
 	}
 	pref := 17400
-	addRule := func(rule ...string) error {
+	addRule := func(selector, oif string, host netip.Addr) error {
 		if pref > 17997 {
 			return errors.New("too many underlay exclusions")
 		}
-		args := []string{"ip", fam, "rule", "add", "pref", strconv.Itoa(pref)}
+		c := routeClaim{Family: family, Pref: pref, Selector: selector, OIF: oif, Host: host, Protocol: 200 + rand.IntN(50)}
 		pref++
-		return r.add(append(args, rule...)...)
+		return r.persistRoute(c)
 	}
 	// Keep the main table's more-specific routes such as the LAN and mesh.
-	if e = addRule("lookup", "main", "suppress_prefixlength", "0"); e != nil {
+	if e = addRule("main", "", netip.Addr{}); e != nil {
 		return e
 	}
-	if e = addRule("oif", dev.Name, "lookup", "main"); e != nil {
+	if e = addRule("physical", dev.Name, netip.Addr{}); e != nil {
 		return e
 	}
 	addrs, e := net.InterfaceAddrs()
@@ -191,16 +223,16 @@ func (r *RouteSet) linux(family int, dev *net.Interface, dst, hosts []string) er
 		if !ip.IsGlobalUnicast() || ip.Is4() != (family == 4) || identity.Subnet.Contains(ip) || ip == netip.MustParsePrefix(proxyV6).Addr() {
 			continue
 		}
-		if e = addRule("from", ip.String(), "lookup", "main"); e != nil {
+		if e = addRule("from", "", ip); e != nil {
 			return e
 		}
 	}
 	for _, h := range hosts {
-		if e = addRule("to", h, "lookup", "main"); e != nil {
+		if e = addRule("to", "", netip.MustParsePrefix(h).Addr()); e != nil {
 			return e
 		}
 	}
-	return r.add("ip", fam, "rule", "add", "pref", "17999", "iif", "lo", "lookup", table)
+	return r.persistRoute(routeClaim{Family: family, Pref: 17999, Selector: "capture", Protocol: 200 + rand.IntN(50)})
 }
 func (r *RouteSet) windows(family int, dev *net.Interface, dst, hosts []string) error {
 	fam := "ipv" + strconv.Itoa(family)
@@ -236,20 +268,45 @@ func (r *RouteSet) windows(family int, dev *net.Interface, dst, hosts []string) 
 			if local {
 				continue
 			}
-			if e = r.add("netsh.exe", "interface", fam, "add", "route", h, idx, gw, "store=active"); e != nil {
+			if e = r.persistRoute(routeClaim{Family: family, Index: dev.Index, Host: ip, Gateway: a, Metric: 2048 + rand.IntN(6144)}); e != nil {
 				return e
 			}
 		}
 	}
 	if family == 6 && len(dst) > 0 {
-		if e := r.add("netsh.exe", "interface", fam, "add", "address", r.tunName, proxyV6, "store=active"); e != nil {
+		if e := r.addTunnel("netsh.exe", "interface", fam, "add", "address", r.tunName, proxyV6, "store=active"); e != nil {
 			return e
 		}
 	}
 	for _, d := range dst {
-		if e := r.add("netsh.exe", "interface", fam, "add", "route", d, r.tunName, "store=active"); e != nil {
+		if e := r.addWindowsCapture(family, netip.MustParsePrefix(d)); e != nil {
 			return e
 		}
 	}
+	return nil
+}
+
+func (r *RouteSet) addWindowsCapture(family int, prefix netip.Prefix) error {
+	gw := netip.IPv4Unspecified()
+	if family == 6 {
+		gw = netip.IPv6Unspecified()
+	}
+	c := routeClaim{Family: family, Index: r.tunIndex, Gateway: gw, Metric: 2048 + rand.IntN(6144), capture: prefix}
+	if present, err := r.journal.probe(c); err != nil {
+		return err
+	} else if present {
+		return errRouteOwnership
+	}
+	if _, err := r.journal.run(c.args(true)...); err != nil {
+		return err
+	}
+	r.undo = append(r.undo, func() error {
+		present, err := r.journal.probe(c)
+		if err != nil || !present {
+			return err
+		}
+		_, err = r.journal.run(c.args(false)...)
+		return err
+	})
 	return nil
 }

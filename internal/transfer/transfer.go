@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"io/fs"
 	"net/http"
@@ -50,29 +51,29 @@ type Job struct {
 	Sources                         []string
 	Total, Done, Speed              int64
 	Updated                         time.Time
+	partialSHA256                   string
+	prefix                          hash.Hash
 }
 type Manager struct {
-	version uint64
-	mu      sync.Mutex
-	path    string
-	jobs    map[string]*Job
-	active  map[string]bool
-	ctx     context.Context
-	client  func(string) *http.Client
-	slots   chan struct{}
-	wg      sync.WaitGroup
+	version  uint64
+	mu       sync.Mutex
+	path     string
+	jobs     map[string]*Job
+	original map[string]any
+	active   map[string]bool
+	ctx      context.Context
+	client   func(string) *http.Client
+	slots    chan struct{}
+	wg       sync.WaitGroup
 }
 
 func New(ctx context.Context, dir string, client func(string) *http.Client) (*Manager, error) {
 	path := filepath.Join(dir, "transfers.json")
-	jobs, e := identity.Read[map[string]*Job](path)
-	if e != nil && !os.IsNotExist(e) {
+	jobs, original, e := readHistory(path)
+	if e != nil {
 		return nil, e
 	}
-	if jobs == nil {
-		jobs = map[string]*Job{}
-	}
-	m := &Manager{path: path, jobs: jobs, ctx: ctx, client: client, slots: make(chan struct{}, 3), active: map[string]bool{}}
+	m := &Manager{path: path, jobs: jobs, original: original, ctx: ctx, client: client, slots: make(chan struct{}, 3), active: map[string]bool{}}
 	for _, j := range jobs {
 		j.Speed = 0
 		if j.Direction == "send" && !finished(j.State) && j.State != "paused" {
@@ -84,6 +85,9 @@ func New(ctx context.Context, dir string, client func(string) *http.Client) (*Ma
 
 // Bind outstanding jobs to the current enrollment before accepting requests.
 func (m *Manager) Bind(r identity.Roster, me identity.Member) error {
+	if err := checkRosterVersion(m.jobs, r.Version); err != nil {
+		return err
+	}
 	m.version = r.Version
 	changed := false
 	for _, j := range m.jobs {
@@ -99,7 +103,7 @@ func (m *Manager) Bind(r identity.Roster, me identity.Member) error {
 		}
 	}
 	if changed {
-		return identity.Write(m.path, m.jobs)
+		return m.persist()
 	}
 	return nil
 }
@@ -122,7 +126,7 @@ func (m *Manager) Wait() {
 func finished(s string) bool {
 	return s == "completed" || s == "cancelled" || s == "rejected" || s == "failed"
 }
-func (m *Manager) save(j *Job) error { j.Updated = time.Now(); return identity.Write(m.path, m.jobs) }
+func (m *Manager) save(j *Job) error { j.Updated = time.Now(); return m.persist() }
 func (m *Manager) List() []Job {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -137,6 +141,18 @@ func digest(r io.Reader) (string, error) {
 	h := sha256.New()
 	_, e := io.Copy(h, r)
 	return hex.EncodeToString(h.Sum(nil)), e
+}
+
+type cancellableSource struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (s cancellableSource) Read(b []byte) (int, error) {
+	if err := s.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return s.r.Read(b)
 }
 func validName(s string) bool {
 	if !fs.ValidPath(s) || s == "." || strings.ContainsAny(s, "\\:\x00\r\n") || len(s) > 1024 || !filepath.IsLocal(filepath.FromSlash(s)) {
@@ -299,6 +315,7 @@ func (m *Manager) Action(id, action, folder string) error {
 			return errors.New("accept or reject first")
 		}
 		j.State = "paused"
+		j.prefix = nil // Verify the saved prefix again when resuming.
 	case "resume":
 		if j.State != "paused" {
 			return errors.New("not paused")
@@ -310,6 +327,9 @@ func (m *Manager) Action(id, action, folder string) error {
 	j.Speed = 0
 	j.Error = ""
 	if e := m.save(j); e != nil {
+		if action == "accept" {
+			_ = os.Remove(j.Folder) // Only the newly-created, empty folder.
+		}
 		*j = old
 		return e
 	}
@@ -411,9 +431,14 @@ func (m *Manager) receive(peer identity.Member, w http.ResponseWriter, r *http.R
 		return Progress{}, errors.New("manifest mismatch")
 	}
 	if r.Method == "DELETE" && !finished(j.State) {
+		old := *j
 		j.State = "cancelled"
+		if e := m.save(j); e != nil {
+			*j = old
+			return Progress{}, e
+		}
 		removePartial(j)
-		return j.Progress, m.save(j)
+		return j.Progress, nil
 	}
 	if r.Method != "PUT" || j.State != "running" {
 		return j.Progress, nil
@@ -421,15 +446,61 @@ func (m *Manager) receive(peer identity.Member, w http.ResponseWriter, r *http.R
 	if r.Header.Get("If-Match") != fmt.Sprintf("\"%d-%d\"", j.Index, j.Offset) {
 		return j.Progress, nil
 	}
+	old := *j
 	if e = commit(j, data); e != nil {
+		*j = old
+		j.prefix = nil
 		j.State = "failed"
 		j.Error = "接收写入或 SHA-256 校验失败"
+		if errors.Is(e, errPartialChanged) || errors.Is(e, errDestinationChanged) {
+			j.Error = e.Error()
+		}
 		j.Speed = 0
-		_ = m.save(j)
-		return j.Progress, nil
 	}
-	return j.Progress, m.save(j)
+	if e = m.save(j); e != nil {
+		// The disk checkpoint is authoritative. The next PUT can replay
+		// this chunk, including the final link if publication succeeded.
+		*j = old
+		j.prefix = nil
+		return Progress{}, e
+	}
+	return j.Progress, nil
 }
+
+var errPartialChanged = errors.New("续传临时文件丢失或内容已改变，已停止写入")
+var errDestinationChanged = errors.New("目标文件已存在且与任务不符，已保留原文件")
+
+const partial = ".norain-part"
+
+// A crash may leave the final link in place, with or without the staging
+// link. Never truncate that inode to replay an older checkpoint.
+func published(root *os.Root, name string, v Entry) (bool, error) {
+	dst, err := root.Lstat(name)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil || !dst.Mode().IsRegular() || dst.Size() != v.Size {
+		return false, errDestinationChanged
+	}
+	f, err := root.Open(name)
+	if err != nil {
+		return false, err
+	}
+	got, err := digest(f)
+	f.Close()
+	if err != nil || got != v.SHA256 {
+		return false, errDestinationChanged
+	}
+	staging, err := root.Lstat(partial)
+	if os.IsNotExist(err) {
+		return true, nil
+	}
+	if err != nil || !os.SameFile(dst, staging) {
+		return false, errDestinationChanged
+	}
+	return true, root.Remove(partial)
+}
+
 func commit(j *Job, data []byte) error {
 	v := j.Files[j.Index]
 	if int64(len(data)) > v.Size-j.Offset || (len(data) == 0 && v.Size > j.Offset) {
@@ -445,23 +516,41 @@ func commit(j *Job, data []byte) error {
 		if e = root.MkdirAll(name, 0700); e != nil {
 			return e
 		}
+	} else if done, err := published(root, name, v); err != nil {
+		return err
+	} else if done {
+		progress(j, j.Done+v.Size-j.Offset)
 	} else {
 		if e = root.MkdirAll(filepath.Dir(name), 0700); e != nil {
 			return e
 		}
-		const tmp = ".norain-part"
-		if st, e := root.Lstat(tmp); e == nil && (!st.Mode().IsRegular() || st.Size() < j.Offset) {
-			return errors.New("invalid staging file")
+		if st, e := root.Lstat(partial); e == nil {
+			if !st.Mode().IsRegular() || st.Size() < j.Offset {
+				return errPartialChanged
+			}
+		} else if j.Offset != 0 || !os.IsNotExist(e) {
+			return errPartialChanged
 		}
 		flags := os.O_RDWR
 		if j.Offset == 0 {
 			flags |= os.O_CREATE
 		}
-		f, e := root.OpenFile(tmp, flags, 0600)
+		f, e := root.OpenFile(partial, flags, 0600)
 		if e != nil {
 			return e
 		}
 		defer f.Close()
+		if j.prefix == nil {
+			j.prefix = sha256.New()
+			if _, e = io.Copy(j.prefix, io.NewSectionReader(f, 0, j.Offset)); e != nil {
+				return e
+			}
+			// Old records have only an offset. The final full-file check
+			// below remains mandatory even for verified prefixes.
+			if j.partialSHA256 != "" && hex.EncodeToString(j.prefix.Sum(nil)) != j.partialSHA256 {
+				return errPartialChanged
+			}
+		}
 		if e = f.Truncate(j.Offset); e != nil {
 			return e
 		}
@@ -474,6 +563,8 @@ func commit(j *Job, data []byte) error {
 		j.Offset += int64(len(data))
 		progress(j, j.Done+int64(len(data)))
 		if j.Offset < v.Size {
+			j.prefix.Write(data)
+			j.partialSHA256 = hex.EncodeToString(j.prefix.Sum(nil))
 			return nil
 		}
 		got, e := digest(f)
@@ -484,15 +575,17 @@ func commit(j *Job, data []byte) error {
 			return e
 		}
 		// Linking publishes without replacing a file created by another process.
-		if e = root.Link(tmp, name); e != nil {
+		if e = root.Link(partial, name); e != nil {
 			return e
 		}
-		if e = root.Remove(tmp); e != nil {
+		if e = root.Remove(partial); e != nil {
 			return e
 		}
 	}
 	j.Index++
 	j.Offset = 0
+	j.prefix = nil
+	j.partialSHA256 = ""
 	if j.Index == len(j.Files) {
 		j.State = "completed"
 		j.Speed = 0
@@ -527,6 +620,7 @@ func (m *Manager) launch(j *Job) {
 }
 func (m *Manager) send(j *Job) {
 	offered := false
+	verified := -1
 	for m.ctx.Err() == nil {
 		m.mu.Lock()
 		state := j.State
@@ -544,7 +638,7 @@ func (m *Manager) send(j *Job) {
 				return
 			}
 		}
-		p, e := m.step(snapshot, offered)
+		p, e := m.step(snapshot, offered, &verified)
 		if upload {
 			<-m.slots
 		}
@@ -559,23 +653,23 @@ func (m *Manager) send(j *Job) {
 			j.Error = e.Error()
 			j.Speed = 0
 			offered = false
+			verified = -1
 			wait = true
 		} else {
 			offered = true
-			if p.Index < 0 || p.Index > len(j.Files) || p.Offset < 0 || (p.Index < len(j.Files) && p.Offset > j.Files[p.Index].Size) || (p.Index == len(j.Files) && (p.State != "completed" || p.Offset != 0)) || (p.State == "completed" && p.Index != len(j.Files)) {
+			if !receiverState(p.State) || !validOffset(p, j.Files) {
 				j.State = "failed"
 				j.Error = "invalid remote offset"
+			} else if p.State == "failed" {
+				j.State, j.Error, j.Speed = p.State, p.Error, 0
 			} else {
 				j.Progress = p
 				if p.State == "paused" || p.State == "pending" {
 					j.State = "waiting"
+					verified = -1
 					wait = true
 				}
-				done := p.Offset
-				for _, v := range j.Files[:p.Index] {
-					done += v.Size
-				}
-				progress(j, done)
+				progress(j, committedBytes(p, j.Files))
 				if finished(j.State) {
 					j.Speed = 0
 				}
@@ -595,7 +689,7 @@ func (m *Manager) send(j *Job) {
 		}
 	}
 }
-func (m *Manager) step(j Job, offered bool) (Progress, error) {
+func (m *Manager) step(j Job, offered bool, verified *int) (Progress, error) {
 	c := m.client(j.Peer)
 	if c == nil {
 		return Progress{State: "failed", Error: "member removed"}, nil
@@ -616,8 +710,20 @@ func (m *Manager) step(j Job, offered bool) (Progress, error) {
 			}
 			defer f.Close()
 			st, e := f.Stat()
-			if e != nil || st.Size() != v.Size {
-				return Progress{State: "failed", Error: "source changed"}, nil
+			if e != nil || !st.Mode().IsRegular() || st.Size() != v.Size {
+				return Progress{State: "failed", Error: "源文件类型或大小已改变，请重新发送"}, nil
+			}
+			if *verified != j.Index {
+				// File size alone cannot detect replacements between runs.
+				// Recheck once per file after restart, pause or reconnect.
+				sum, err := digest(cancellableSource{m.ctx, f})
+				if m.ctx.Err() != nil {
+					return Progress{}, m.ctx.Err()
+				}
+				if err != nil || sum != v.SHA256 {
+					return Progress{State: "failed", Error: "源文件无法读取或内容已改变，请重新发送"}, nil
+				}
+				*verified = j.Index
 			}
 			body = io.NewSectionReader(f, j.Offset, min(Chunk, v.Size-j.Offset))
 		}

@@ -167,16 +167,18 @@ namespace Norain {
                 Put(rail,0,0,rw,H);
                 foreach(Control c in rail.Controls){
                     var r=design[c];
-                    if(c==login||c==health||r.Y==676){
-                        int fromBottom=c==login?129:c==health?82:50;
+                    if(c==health||r.Y==676){
+                        int fromBottom=c==health?82:50;
                         Put(c,compact?12:24,H-fromBottom,rw-(compact?18:32),r.Height);
+                    }else if(c==networkSwitcher){
+                        Put(c,compact?6:14,shortScreen?55:84,rw-(compact?12:28),shortScreen?34:40);
                     }else if(c is Button){
                         int i=Array.IndexOf(nav,c);
                         Put(c,compact?6:14,(shortScreen?96:138)+i*55,rw-(compact?12:28),48);
-                    }else if(c is PictureBox)Put(c,compact?12:24,28,compact?29:35,compact?29:35);
+                    }else if(c is PictureBox)Put(c,compact?12:24,shortScreen?12:28,compact?29:35,compact?29:35);
                     else if(r.Y==25){
                         c.Font=DisplayFont(Px(compact?20:26),true);
-                        Put(c,compact?45:69,20,rw-(compact?46:72),46);
+                        Put(c,compact?45:69,shortScreen?4:20,rw-(compact?46:72),46);
                     }
                     else{c.Visible=!shortScreen;Put(c,compact?12:26,104,rw-26,22);}
                 }
@@ -211,9 +213,10 @@ namespace Norain {
                 Fit(exit.Parent,0,0,stack?width:half);
                 Fit(nodeName.Parent,stack?0:half+16,stack?580:0,stack?width:width-half-16);
                 int offset=width<790?56:0;
-                Fit(sources.Parent,0,0,width,offset);
+                Fit(startSettings,0,0,width); Fit(linkSettings,0,160,width); Fit(sources.Parent,0,0,width,offset);
+                Fit(versionSettings,0,448,width);
                 Fit(jobs.Parent,0,228+offset,width,Math.Max(0,extra-offset));
-                for(int i=0;i<3;i++){
+                for(int i=0;i<tabs.Length;i++){
                     pages[i].ResumeLayout(true);pages[i].AutoScrollPosition=new Point(0,scrolls[i]);
                 }
                 Invalidate(true);

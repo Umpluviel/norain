@@ -28,6 +28,9 @@ func (d profile) startupSetting(op, gui, key string) (string, error) {
 	if e != nil {
 		return "", e
 	}
+	if _, child := d.parentProfile(); child && op != "status" {
+		return "", errors.New("子网络不能修改默认网络的登录启动项")
+	}
 	cmd := "\"" + gui + "\" -login -dir " + windows.EscapeArg(dir)
 	rights := uint32(registry.QUERY_VALUE)
 	if op == "on" || op == "off" {
@@ -68,6 +71,9 @@ func (d profile) startupSetting(op, gui, key string) (string, error) {
 	case "off":
 		if prev == "" {
 			return "off", nil
+		}
+		if !strings.EqualFold(prev, cmd) {
+			return "", errors.New("该登录项属于其他目录，已保留")
 		}
 		return "off", k.DeleteValue(runName)
 	}

@@ -11,7 +11,10 @@ import (
 // The probe only checks reachability. ICE must discover its own mapping on
 // its own socket. No mapping from this probe is used as a peer address.
 func (n *Node) bindingOK(addr string) bool {
-	d := n.dialer(addr)
+	d, e := n.dialer(addr)
+	if e != nil {
+		return false
+	}
 	d.Timeout = time.Second
 	c, e := d.DialContext(n.ctx, "udp", addr)
 	if e != nil {

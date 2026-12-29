@@ -21,6 +21,9 @@ try {
         go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}}|{{.Dir}}{{end}}{{end}}' ./cmd/norain
         if ($LASTEXITCODE) { throw "Could not list modules for $os" }
     }
+    $program = & "$PWD/build/norain3.exe" version
+    if ($LASTEXITCODE -or $program -notmatch '^Norain (\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?)$') { throw 'Cannot determine package version' }
+    $version = $Matches[1]
     & "$PSScriptRoot/desktop.ps1" -OutDir build -Driver $Driver
     $notice = [System.Text.StringBuilder]::new()
     [void]$notice.AppendLine('Go toolchain and standard library')
@@ -42,7 +45,7 @@ try {
     $notice.ToString() | Set-Content -LiteralPath build/THIRD-PARTY-NOTICES.txt -Encoding utf8
     $packages = @()
     foreach ($os in 'linux','windows') {
-        $dest = "build/Norain3-3.0.1-$os-amd64"
+        $dest = "build/Norain3-$version-$os-amd64"
         $null = New-Item -ItemType Directory -Force -Path "$dest/docs"
         $files = @('README.md','Norain3.0开发目标.md','build/THIRD-PARTY-NOTICES.txt')
         if ($os -eq 'windows') {
@@ -50,7 +53,7 @@ try {
             Copy-Item -LiteralPath (Join-Path $Driver 'LICENSE.txt') -Destination "$dest/Wintun-LICENSE.txt"
         } else { $files += 'build/linux-amd64/norain3' }
         Copy-Item -LiteralPath $files -Destination $dest
-        $docs = @('docs/组网Demo验收.md','docs/使用与验收.md')
+        $docs = @('docs/组网Demo验收.md','docs/使用与验收.md','docs/Norain3-版本兼容与无损升级.md','docs/Norain3-兼容升级与多网络调研.md')
         Copy-Item -LiteralPath $docs -Destination "$dest/docs"
         # Never archive a whole destination folder. An existing user's
         # local state or exported subscriptions may be present in it.
@@ -66,26 +69,28 @@ try {
         } finally { $zip.Dispose() }
         $packages += "$dest.zip"
     }
-    $winPackage=(Resolve-Path 'build/Norain3-3.0.1-windows-amd64.zip').Path
+    $winPackage=(Resolve-Path "build/Norain3-$version-windows-amd64.zip").Path
     $hash=(Get-FileHash $winPackage).Hash
     $compiler=Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
-    & $compiler /nologo /target:winexe /optimize+ /platform:x64 /codepage:65001 /r:System.IO.Compression.dll /r:Microsoft.CSharp.dll /win32manifest:desktop\app.manifest /win32icon:build\norain.ico "/resource:$winPackage,payload.$hash" /out:build\Norain3-Setup.exe installer\windows\Setup.cs
+    $setupSources = (Get-ChildItem -LiteralPath installer/windows -Filter '*.cs' -File | Where-Object Name -NotLike '*Tests.cs').FullName
+    & $compiler /nologo /target:winexe /optimize+ /platform:x64 /codepage:65001 /r:System.IO.Compression.dll /r:Microsoft.CSharp.dll /r:System.Management.dll /r:System.Web.Extensions.dll /r:System.Security.dll /win32manifest:desktop\app.manifest /win32icon:build\norain.ico "/resource:$winPackage,payload.$hash" /out:build\Norain3-Setup.exe @setupSources
     if ($LASTEXITCODE) { throw 'Windows setup build failed' }
     $packages += 'build/Norain3-Setup.exe'
     $env:GOOS='linux'
     $payload='installer/linux/payload.zip'
     if (Test-Path -LiteralPath $payload) { throw "Unexpected existing $payload" }
-    Copy-Item -LiteralPath 'build/Norain3-3.0.1-linux-amd64.zip' -Destination $payload
+    Copy-Item -LiteralPath "build/Norain3-$version-linux-amd64.zip" -Destination $payload
     try {
-        go build -tags installer -trimpath -buildvcs=false -ldflags='-s -w' -o build/Norain3-Setup-linux-amd64 ./installer/linux
+        $payloadHash=(Get-FileHash -LiteralPath $payload).Hash.ToLowerInvariant()
+        go build -tags installer -trimpath -buildvcs=false "-ldflags=-s -w -X main.payloadSHA256=$payloadHash" -o build/Norain3-Setup-linux-amd64 ./installer/linux
         if ($LASTEXITCODE) { throw 'Linux setup build failed' }
     } finally { Remove-Item -LiteralPath $payload }
     $packages += 'build/Norain3-Setup-linux-amd64'
-    $source = 'build/Norain3-3.0.1-source.zip'
+    $source = "build/Norain3-$version-source.zip"
     $include = @('README.md','Norain3.0开发目标.md','go.mod','go.sum','.gitignore','.gitattributes','build/THIRD-PARTY-NOTICES.txt') + $docs
-    $include += 'internal/proxy/data/domains.gz','internal/proxy/data/cn.cidr','internal/proxy/data/NOTICES.txt'
+    $include += 'internal/proxy/data/domains.gz','internal/proxy/data/cn.cidr','internal/proxy/data/NOTICES.txt','.github/workflows/go.yml'
     foreach ($file in Get-ChildItem -LiteralPath cmd,desktop,internal,scripts,tests,installer -File -Recurse) {
-        if ($file.Extension -in '.go','.cs','.ps1','.sh','.cjs','.manifest' -or $file.Name -eq 'Node-LICENSE.txt') {
+        if ($file.Extension -in '.go','.cs','.ps1','.sh','.cjs','.manifest' -or $file.Name -eq 'Node-LICENSE.txt' -or ($file.Name -eq 'README.md' -and $file.FullName.StartsWith((Join-Path $PWD 'tests\')))) {
             $include += [IO.Path]::GetRelativePath($PWD.Path,$file.FullName).Replace('\','/')
         }
     }

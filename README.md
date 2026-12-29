@@ -1,6 +1,10 @@
-# Norain 3.0.1
+# Norain 3.0.2-dev.2
 
-[下载正式版](https://github.com/Umpluviel/norain/releases/tag/3.0.1) · [使用与验收](docs/使用与验收.md) · [校验文件](https://github.com/Umpluviel/norain/releases/download/3.0.1/SHA256SUMS.txt)
+[下载 3.0.1 正式版](https://github.com/Umpluviel/norain/releases/tag/3.0.1) · [使用与验收](docs/使用与验收.md) · [3.0.1 校验文件](https://github.com/Umpluviel/norain/releases/download/3.0.1/SHA256SUMS.txt) · [开发版兼容与升级说明](docs/Norain3-版本兼容与无损升级.md)
+
+[下载 3.0.2-dev.2 预发布版](https://github.com/Umpluviel/norain/releases/tag/3.0.2-dev.2) · [预发布版校验文件](https://github.com/Umpluviel/norain/releases/download/3.0.2-dev.2/SHA256SUMS.txt)
+
+当前源码为 3.0.2-dev.2 临时测试版，包含多网络管理、混版协商、临时地址重发现和安装器交接。使用候选程序执行 `norain3 -dir "<原配置目录>" upgrade check -live -json` 可预检运行中主网络的配置。停机后可用 `upgrade check -offline -json` 复查。安装器只交接可核实归属的单个原实例，交接期间核心会短暂重启。请先正常退出子网络及额外管理窗口。失败时保留恢复目录和最新签名成员表，不要用整份旧配置覆盖现有目录。Windows 的整机断电恢复和完整系统级复测尚未完成。
 
 运行 `norain3 version` 查看版本。首次从旧架构的开发版迁移时，请保留旧配置备份并使用独立目录，按本版流程创建或加入网络。无需同时运行两套系统代理。
 
@@ -8,11 +12,11 @@
 
 ## 安装
 
-Windows x64 运行 `Norain3-Setup.exe`。安装窗口显示进度，可选择程序和设备配置目录，勾选登录自启动、加入用户 PATH、创建桌面和开始菜单快捷方式。升级前退出同目录的程序。保留原身份时选用原来的 `.norain`，同一配置只运行一个节点。
+Windows x64 运行 `Norain3-Setup.exe`。安装窗口显示进度，可选择程序和设备配置目录，勾选登录自启动、加入用户 PATH、创建桌面和开始菜单快捷方式。升级时保持原程序和配置路径、登录会话及权限。若无法确认正在运行的程序、权限或参数，先核对提示并正常退出相关程序。每份配置只运行一个核心。
 
 Linux x64 运行 `chmod +x Norain3-Setup-linux-amd64`，再运行 `./Norain3-Setup-linux-amd64`。有桌面且已安装 Zenity 时自动显示图形安装器，其余环境使用交互式命令行。可加 `--gui` 或 `--cli`，用 `--help` 查看安装选项。安装后的 Linux 节点使用命令行。
 
-默认安装到 `~/.local/opt/norain3`，配置目录为 `~/.local/share/norain3`。可用 `--dir` 和 `--profile` 指定路径。无人值守示例为 `./Norain3-Setup-linux-amd64 --yes --startup --shortcut --path=true`。启用 PATH 会在 `~/.local/bin` 创建链接，按需追加到 `~/.profile`，重新登录生效。快捷方式在应用菜单中打开状态。自启动使用 systemd 用户服务，在已加入网络的前提下于下次登录运行用户态节点。取消已有自启动可用 `systemctl --user disable norain3.service`。安装器不启动或重启正在运行的服务。
+默认安装到 `~/.local/opt/norain3`，配置目录为 `~/.local/share/norain3`。可用 `--dir` 和 `--profile` 指定路径。无人值守示例为 `./Norain3-Setup-linux-amd64 --yes --startup --shortcut --path=true`。启用 PATH 会在 `~/.local/bin` 创建链接，按需追加到 `~/.profile`，重新登录生效。快捷方式在应用菜单中打开状态。自启动使用 systemd 用户服务，在已加入网络的前提下于下次登录运行用户态节点。取消已有自启动可用 `systemctl --user disable norain3.service`。升级时识别原进程及 systemd 服务归属，保持原运行或停机状态。中断后的恢复命令见[升级说明](docs/Norain3-版本兼容与无损升级.md)。
 
 ## Windows 桌面启动
 
@@ -24,6 +28,28 @@ Linux x64 运行 `chmod +x Norain3-Setup-linux-amd64`，再运行 `./Norain3-Set
 2. 默认用户态能组网、提供出口和互传文件。其他程序访问虚拟地址或要使用代理时，点网络代理页的“启用网卡”，确认后请求管理员权限重启。网卡启动后还要单独启用代理。请在可信目录中运行。
 3. 点窗口右上角 × 或按 Alt+F4 收到系统托盘，组网、代理和文件传输继续运行。双击托盘图标或再次运行同目录的桌面程序即可恢复。需要停止时，在托盘菜单中选择“退出并停止节点”，也可执行 `norain3 stop`。用 `norain3 open` 管理独立启动的命令行节点时，退出管理窗口会保留独立节点。注销 Windows 或关机时桌面节点会结束。
 4. 左下角“登录时自动启动”控制当前用户的开机自启动，默认关闭。开启后在 Windows 登录时以普通权限启动桌面窗口，不自动提权或接管路由。每个用户仅注册一个配置目录，移动程序前建议先关闭自启动。
+5. 桌面首次启动节点时默认关闭控制通道自动重连。可在设置中开启或点击“立即重试”。仅附加到独立命令行节点时保留其原策略。控制通道、成员数据路径和出口可用性分别判断。
+
+## 一台电脑加入多个网络
+
+Windows 左栏点击当前网络旁的“切换”，在“我的网络”中选择已有网络，或输入本机别名后点“添加并打开”。每个网络使用自己的窗口，打开其他网络时当前网络继续运行。新窗口可创建网络或申请加入。已有 CLI 核心会直接附加管理窗口。
+
+默认网络继续使用原目录。以下命令在同一主配置目录执行，先增加名为“校园”的空配置，再使用它生成加入申请。把申请及核对过的设备指纹交给对应建网者。收到邀请后执行加入命令，替换示例路径及指纹。
+
+```text
+norain3 networks add 校园
+norain3 -network 校园 network request -name Laptop
+norain3 -network 校园 network join -file invite.nri -id 建网者完整指纹
+norain3 -network 校园 start
+norain3 networks list -json
+norain3 -network 校园 file list
+norain3 -network 校园 stop
+```
+
+- 本机别名可用 1 至 32 个汉字、英文字母、数字、下划线或非首位短横线。保留 `default` 和系统设备名。使用时区分大小写。省略 `-network` 始终选择原默认网络。
+- 各子网络分别保存在 `networks/<别名>`，密钥、成员名单、出口授权、文件记录和重连设置相互独立。可在各网使用相同的设备名和虚拟 IP。只交换本网络的邀请和申请。
+- `networks start` 批量启动已入网、尚未运行的子网络。`networks stop` 只停止仍能核对批次归属的核心，默认网络、单独启动或后来替换的进程不会被它关闭。逐网使用 `-network 别名 stop` 可停止单独启动的子网络。
+- 多个用户态网络可以同时运行。系统 TUN 和代理在同一 Windows 主机或 Linux 网络命名空间内只允许一个网络接管。普通应用通过虚拟 IPv4 访问当前系统 TUN 所属网络。显式监听地址和 UDP 端口应避开其他实例。切换网络不会修改主网络的登录自启动设置。
 
 ### 虚拟网卡名称
 

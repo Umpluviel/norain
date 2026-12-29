@@ -13,7 +13,6 @@ import (
 	"github.com/pion/ice/v4"
 	"github.com/pion/stun/v4"
 
-	"norain.local/norain/internal/identity"
 	"norain.local/norain/internal/network/physical"
 )
 
@@ -120,11 +119,10 @@ func (n *Node) handleSignal(l *link, msg signal) {
 }
 
 func (n *Node) allowed(ip netip.Addr) bool {
-	if ip == netip.MustParseAddr("fd66:6e6f:7261:696e::1") {
-		return false
+	if n.opt.Loopback {
+		return !ip.Is4In6() && ip.IsLoopback()
 	}
-	return ip.IsValid() && !ip.Is4In6() && !identity.Subnet.Contains(ip) &&
-		((n.opt.Loopback && ip.IsLoopback()) || (!n.opt.Loopback && ip.IsGlobalUnicast()))
+	return physical.Underlay(ip)
 }
 
 func (n *Node) agent(p path) (*ice.Agent, error) {
@@ -136,13 +134,16 @@ func (n *Node) agent(p path) (*ice.Agent, error) {
 		nets = nets[1:]
 	}
 	opts := []ice.AgentOption{ice.WithNetworkTypes(nets), ice.WithMulticastDNSMode(ice.MulticastDNSModeDisabled), ice.WithDisconnectedTimeout(3 * time.Second), ice.WithFailedTimeout(4 * time.Second), ice.WithKeepaliveInterval(time.Second), ice.WithSTUNGatherTimeout(2 * time.Second), ice.WithRemoteIPFilter(filter)}
-	if n.opt.System {
+	if !n.opt.Loopback {
 		real, err := physical.New(n.Tunnel.Name)
 		if err != nil {
 			return nil, err
 		}
+		// Pion otherwise allocates TURN sockets on a wildcard address. The
+		// filter makes host, STUN and UDP TURN use explicit interface IPs.
 		opts = append(opts, ice.WithNet(real), ice.WithInterfaceFilter(func(name string) bool { return !strings.EqualFold(name, n.Tunnel.Name) }))
 	}
+	opts = append(opts, ice.WithIPFilter(filter))
 	if n.opt.Loopback {
 		opts = append(opts, ice.WithIncludeLoopback())
 	}
@@ -189,7 +190,7 @@ func (n *Node) agent(p path) (*ice.Agent, error) {
 		if len(urls) > 0 {
 			types = append(types, ice.CandidateTypeServerReflexive)
 		}
-		opts = append(opts, ice.WithIPFilter(filter), ice.WithUrls(urls), ice.WithCandidateTypes(types), ice.WithContinualGatheringPolicy(ice.GatherContinually), ice.WithRenomination(ice.DefaultNominationValueGenerator()), ice.WithAutomaticRenomination(3*time.Second))
+		opts = append(opts, ice.WithUrls(urls), ice.WithCandidateTypes(types), ice.WithContinualGatheringPolicy(ice.GatherContinually), ice.WithRenomination(ice.DefaultNominationValueGenerator()), ice.WithAutomaticRenomination(3*time.Second))
 	}
 	return ice.NewAgentWithOptions(opts...)
 }
