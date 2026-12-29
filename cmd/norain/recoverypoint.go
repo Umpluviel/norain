@@ -44,7 +44,7 @@ func (d profile) checkChildren() error {
 // and arbitrary files in the user's profile. Recovery never replays a roster,
 // a grant, or a lease merely because the executable was rolled back.
 func profileFilesToSave() []string {
-	return []string{"device.key", "network.nri", membershipFile, "provider.key", "proxy-settings.json", "transfers.json", "desktop-reconnect", "enhanced-rules.txt", "tun-name.txt", "manual-proxy-lease.json", "dns-lease.json", "routes-recovery.json"}
+	return []string{"device.key", "network.nri", membershipFile, "provider.key", "proxy-settings.json", "transfers.json", "provider-paused", "desktop-reconnect", "desktop-tray-exit", "enhanced-rules.txt", "tun-name.txt", "manual-proxy-lease.json", "dns-lease.json", "routes-recovery.json"}
 }
 
 type recoveryManifest struct {

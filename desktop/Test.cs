@@ -138,7 +138,7 @@ namespace Norain {
             string tag=connected?"connected":"first";
             try{
                 VerifyPreference();
-                if(!retry.Enabled||retry.Checked||ReconnectPreference.Read(host.Folder)!=false)
+                if(!retry.Enabled||!retry.Checked||ReconnectPreference.Read(host.Folder)!=true)
                     throw new Exception("Unexpected fresh desktop retry policy");
                 if(!coreStatus.Text.Contains(Program.Version))throw new Exception("Missing desktop version");
                 for(int i=0;connected&&i<30&&(state==null||state.Exits.Length==0);i++){await Task.Delay(500);await RefreshState();}

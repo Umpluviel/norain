@@ -21,6 +21,7 @@ type controlPlan struct {
 	failures                    int
 	flapping                    bool
 	reason                      string
+	cache                       []cachedAddress
 	hint                        *endpointHint
 	lastTarget                  string
 	newHint, incompatible       bool

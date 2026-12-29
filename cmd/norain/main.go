@@ -25,6 +25,9 @@ import (
 )
 
 func main() {
+	if launchMaintenance() {
+		return
+	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	if e := run(ctx, os.Args[1:]); e != nil {
@@ -208,6 +211,17 @@ func run(ctx context.Context, args []string) error {
 	}
 	d = selected
 	switch args[0] {
+	case "uninstall":
+		return d.uninstall(args[1:])
+	case "repair":
+		return d.repairFiles(args[1:])
+	case "recover":
+		return d.recoverNetwork(args[1:])
+	case "reset":
+		return d.resetPreferences(args[1:])
+	case "desktop-resume":
+		fmt.Println(d.silentOwner(ctx))
+		return nil
 	case "upgrade":
 		return d.upgrade(args[1:], os.Stdout)
 	case "start":
@@ -260,12 +274,7 @@ func run(ctx context.Context, args []string) error {
 	case "up":
 		return d.up(ctx, args[1:], false)
 	case "desktop-host":
-		// Hiding the window keeps this pipe open. Exiting the tray app
-		// or losing its parent releases our TUN and policy routes.
-		live, cancel := context.WithCancel(ctx)
-		defer cancel()
-		go func() { _, _ = io.Copy(io.Discard, os.Stdin); cancel() }()
-		return d.up(live, args[1:], true)
+		return d.up(ctx, args[1:], true)
 	case "open", "file", "proxy":
 		return d.invoke(ctx, args)
 	case "status":
@@ -420,7 +429,7 @@ func (d profile) initDesktop() error {
 	if err != nil {
 		return err
 	}
-	_, err = f.WriteString("off")
+	_, err = f.WriteString("on")
 	return errors.Join(err, f.Close())
 }
 
@@ -431,6 +440,7 @@ func (d profile) up(ctx context.Context, args []string, desktop bool) error {
 	f := flag.NewFlagSet("up", flag.ContinueOnError)
 	var o network.Options
 	o.ProgramVersion = version
+	o.CacheDir = string(d)
 	f.BoolVar(&o.System, "tun", false, "use system TUN")
 	f.StringVar(&o.TunName, "tun-name", "", "virtual network interface name (default norain3)")
 	f.BoolVar(&o.Loopback, "loopback", false, "restrict ICE candidates to loopback")
@@ -473,6 +483,11 @@ func (d profile) up(ctx context.Context, args []string, desktop bool) error {
 		return e
 	}
 	defer admin.close()
+	releaseStop, err := watchRecovery(admin)
+	if err != nil {
+		return err
+	}
+	defer releaseStop()
 	if err := d.checkParentLock(); err != nil {
 		return err
 	}
@@ -485,6 +500,16 @@ func (d profile) up(ctx context.Context, args []string, desktop bool) error {
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	if desktop {
+		// EOF normally releases the tunnel, even if the desktop crashes.
+		// Only a previously acknowledged tray action may keep this core.
+		go func() {
+			_, _ = io.Copy(io.Discard, os.Stdin)
+			if !admin.silent.Load() {
+				cancel()
+			}
+		}()
+	}
 	go func() {
 		select {
 		case <-admin.stop:

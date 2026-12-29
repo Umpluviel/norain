@@ -38,24 +38,26 @@ type ExitView struct {
 	Checked                          time.Time
 }
 type Snapshot struct {
-	ProxyPreferenceError                                                string
-	FirewallError                                                       string
-	SelectedExit, SelectionReason, PhysicalInterface                    string
-	AutomaticExit                                                       bool
-	BypassError                                                         string
-	WholeNetwork                                                        bool
-	TunName                                                             string
-	SystemProxyPaused                                                   bool
-	Device, IP, Owner, Mode, Rules, ProxyStats, ExitName, ExitInterface string
-	Family                                                              string
-	Version                                                             uint64
-	System                                                              bool
-	Peers                                                               []network.Status
-	Exits                                                               []ExitView
-	Port                                                                uint16
-	Allow, Interfaces, Labels                                           []string
-	Jobs                                                                []transfer.Job
-	Public                                                              proxy.Public
+	StartupSupported, HasProxyPolicy, LegacyProxy, AutoProxy, ProxyPending, RequestTunnel, AutoProvider, RegisteredProvider bool
+	StartupStatus                                                                                                           string
+	ProxyPreferenceError                                                                                                    string
+	FirewallError                                                                                                           string
+	SelectedExit, SelectionReason, PhysicalInterface                                                                        string
+	AutomaticExit                                                                                                           bool
+	BypassError                                                                                                             string
+	WholeNetwork                                                                                                            bool
+	TunName                                                                                                                 string
+	SystemProxyPaused                                                                                                       bool
+	Device, IP, Owner, Mode, Rules, ProxyStats, ExitName, ExitInterface                                                     string
+	Family                                                                                                                  string
+	Version                                                                                                                 uint64
+	System                                                                                                                  bool
+	Peers                                                                                                                   []network.Status
+	Exits                                                                                                                   []ExitView
+	Port                                                                                                                    uint16
+	Allow, Interfaces, Labels                                                                                               []string
+	Jobs                                                                                                                    []transfer.Job
+	Public                                                                                                                  proxy.Public
 }
 type Reply struct {
 	Message, Error string
@@ -67,35 +69,37 @@ type record struct {
 	state string
 }
 type Runtime struct {
-	selection            *selector
-	physicalInterface    string
-	bypassError          string
-	exitID               string
-	family               string
-	dir                  string
-	dnsRestore           func() error
-	membership           Membership
-	ctx                  context.Context
-	cancel               context.CancelFunc
-	node                 *network.Node
-	r                    identity.Roster
-	me                   identity.Member
-	clients              map[string]*http.Client
-	api                  *http.Server
-	files                *transfer.Manager
-	provider             *proxy.Provider
-	mu                   sync.RWMutex
-	exits                map[string]record
-	busy                 map[string]bool
-	change               sync.Mutex
-	preferenceOverridden bool
-	preferenceError      string
-	engine               *proxy.Engine
-	routes               *proxy.RouteSet
-	capture              *resourceguard.Lease
-	restoreProxy         func() error
-	rules, mode          string
-	ruleBindings         map[string]string
+	selection                   *selector
+	physicalInterface           string
+	bypassError                 string
+	exitID                      string
+	family                      string
+	dir                         string
+	dnsRestore                  func() error
+	membership                  Membership
+	ctx                         context.Context
+	cancel                      context.CancelFunc
+	node                        *network.Node
+	r                           identity.Roster
+	me                          identity.Member
+	clients                     map[string]*http.Client
+	api                         *http.Server
+	files                       *transfer.Manager
+	provider                    *proxy.Provider
+	mu                          sync.RWMutex
+	exits                       map[string]record
+	busy                        map[string]bool
+	change                      sync.Mutex
+	preferenceOverridden        bool
+	startupStatus               string
+	proxyPending, requestTunnel bool
+	preferenceError             string
+	engine                      *proxy.Engine
+	routes                      *proxy.RouteSet
+	capture                     *resourceguard.Lease
+	restoreProxy                func() error
+	rules, mode                 string
+	ruleBindings                map[string]string
 }
 
 func New(ctx context.Context, n *network.Node, r identity.Roster, dir string) (*Runtime, error) {
@@ -335,6 +339,20 @@ func (a *Runtime) state() Snapshot {
 	}
 	s.SystemProxyPaused = a.restoreProxy != nil
 	s.ProxyPreferenceError = a.preferenceError
+	s.StartupSupported = true
+	s.ProxyPending, s.RequestTunnel, s.StartupStatus = a.proxyPending, a.requestTunnel, a.startupStatus
+	if a.engine != nil && len(a.available()) == 0 {
+		s.StartupStatus = "出口不可用，代理流量已阻止。点击“停止代理”可恢复系统网络。"
+	}
+	if p, fields, err := readPreference(a.dir); err == nil {
+		s.HasProxyPolicy = p.Mode != "" && p.validate() == nil
+		s.LegacyProxy = p.Enabled && fields["OnAvailable"] == nil
+		s.AutoProxy = p.Enabled && string(fields["OnAvailable"]) == "true"
+	}
+	s.RegisteredProvider, s.AutoProvider = a.provider.Startup()
+	if why := a.provider.StartupError(); why != "" {
+		s.StartupStatus = why
+	}
 	s.FirewallError = a.provider.FirewallError()
 	s.BypassError = a.bypassError
 	s.Family = a.family
@@ -532,6 +550,9 @@ func (a *Runtime) use(q Request, saved *proxyPreference) error {
 	var selector *selector
 	if auto {
 		selector = newSelector()
+		if restoring && saved.probes != nil {
+			selector = saved.probes
+		}
 		if !restoring {
 			ctx, cancel := context.WithTimeout(a.ctx, 15*time.Second)
 			selector.refresh(ctx, a)
@@ -658,6 +679,37 @@ func (a *Runtime) Do(ctx context.Context, q Request) (Reply, error) {
 		return out, errors.New("节点正在停止")
 	}
 	switch q.Action {
+	case "startup-proxy":
+		if q.Name != "on" && q.Name != "off" {
+			return out, errors.New("启动选项无效")
+		}
+		p, fields, err := readPreference(a.dir)
+		if err != nil {
+			return out, err
+		}
+		if p.Mode == "" || p.validate() != nil {
+			return out, errors.New("请先成功启用一次代理，保存出口和分流方式")
+		}
+		value := json.RawMessage("false")
+		if q.Name == "on" {
+			value = json.RawMessage("true")
+		}
+		fields["Enabled"], fields["OnAvailable"] = value, value
+		if err = a.writePreference(fields); err != nil {
+			return out, err
+		}
+		if q.Name == "off" {
+			a.cancelStartup()
+		}
+		out.Message = "已保存代理启动选项，下次启动生效"
+		return out, nil
+	case "startup-provider":
+		if q.Name != "on" && q.Name != "off" {
+			return out, errors.New("启动选项无效")
+		}
+		return out, a.provider.SetStartup(q.Name == "on")
+	case "resume-provider":
+		return out, a.provider.Resume()
 	case "provide":
 		if q.Port == 0 {
 			q.Port = 1080
@@ -681,7 +733,7 @@ func (a *Runtime) Do(ctx context.Context, q Request) (Reply, error) {
 	case "restore-upgrade":
 		return out, a.restoreUpgrade(q)
 	case "use":
-		a.preferenceOverridden = true
+		a.cancelStartup()
 		if err := ValidateProxyPreference(a.dir); err != nil {
 			return out, err
 		}
@@ -717,7 +769,7 @@ func (a *Runtime) Do(ctx context.Context, q Request) (Reply, error) {
 		a.rules = q.Rules
 		return out, nil
 	case "stop":
-		a.preferenceOverridden = true
+		a.cancelStartup()
 		err := a.stopProxy()
 		if saveErr := a.clearPreference(); saveErr != nil {
 			a.preferenceError = saveErr.Error()

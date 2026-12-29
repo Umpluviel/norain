@@ -78,7 +78,7 @@ namespace Norain {
                     nextReleaseCheck=DateTime.UtcNow.AddSeconds(10);
                     return;
                 }
-                using(var dialog=Dialog(result.Required?"Norain 强制更新":"Norain 更新提醒",508,256)){
+                using(var dialog=Dialog(result.Required?"Norain 必要更新":"Norain 可选更新",508,256)){
                     PopulateReleaseDialog(dialog,result,page=>{
                         using(Process.Start(new ProcessStartInfo(page){UseShellExecute=true})){}
                     });
@@ -101,10 +101,10 @@ namespace Norain {
 
         internal static void PopulateReleaseDialog(Form d,ReleaseCheck release,Action<string> open){
             bool required=release.Required;
-            Txt(d,required?"需要更新到新主版本":"发现新正式版",24,18,460,36,21,true,required?Red:Accent);
+            Txt(d,required?"此版本为必要更新":"发现可选更新",24,18,460,36,21,true,required?Red:Accent);
             Txt(d,"当前版本  "+release.current+"     →     正式版  "+release.latest,24,64,460,32,15,true);
             var detail=Txt(d,required?
-                "请前往 GitHub 更新后再使用管理窗口。\n关闭提示会返回托盘，节点继续运行。":
+                "发布者要求更新后再使用管理窗口。\n关闭提示会返回托盘，节点继续运行。":
                 "可以前往 GitHub 查看更新内容并下载安装包，也可以稍后更新。",
                 24,104,460,66,14,false,Muted);
             var back=Btn(d,required?"返回托盘":"暂不更新",202,194,126,()=>d.Close());

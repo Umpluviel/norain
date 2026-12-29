@@ -1,6 +1,6 @@
 package main
 
-const version = "3.2.0"
+const version = "3.3.0"
 const desktopAPI = 1
 const profileFormat = 1
 const intro = `Norain ` + version + `  |  私有组网 · 网络代理 · 文件互传
@@ -8,6 +8,15 @@ const intro = `Norain ` + version + `  |  私有组网 · 网络代理 · 文件
 用法  norain3 [-dir 配置目录] [-network 网络名称] 命令 [子命令] [选项]
 帮助  norain3 -help   ·   norain3 help proxy   ·   norain3 file send -help
 
+  uninstall [-purge] [-apply]   默认保留配置。-purge 完全卸载，删除本安装主、子网络的身份和授权
+  repair [-package 同版ZIP] [-apply]   检查或修复程序文件。清单缺失时另加 -sha256 ZIP摘要
+  reset [-apply]    恢复当前网络的初始设置并撤销本机出口，保留程序、身份和成员
+  recover [-apply]  恢复当前配置的 DNS、路由和手动代理
+  recover -force    立即停止本机全部 Norain 节点，强制恢复全局网络，保留程序
+  除 -force 外，以上命令均默认预览，加 -apply 才执行。
+  proxy startup-proxy -name on|off     可用时恢复已保存的代理
+  proxy startup-provider -name on|off  启动时恢复已注册出口
+  proxy resume-provider                恢复已暂停的本机出口
   version           显示程序版本
   upgrade latest    查询 GitHub 最新正式版，无需启动节点
   upgrade check     只读检查升级前的设备身份、成员表和本地设置
@@ -34,7 +43,7 @@ Windows 也可直接双击 Norain-Desktop.exe。Linux 使用命令行。`
 const upgradeHelp = `升级检查  ·  norain3 -dir <原配置目录> upgrade <子命令>
 
   norain3 upgrade latest [-json]   仅查询官方最新正式版，无需配置目录
-  更新到更高主版本时提示强制更新，同主版本有新版时普通提醒。
+  只有更新的正式版才提示。发布者可指定必要更新，未指定时按可选更新处理。
   查询失败时保持静默，-json 返回 unavailable。此命令不下载或安装。
 
   check [-offline|-live] [-json] [-allow-empty]  只读预检

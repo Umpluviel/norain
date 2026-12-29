@@ -46,6 +46,7 @@ namespace Norain {
                 string text="控制通道  "+ControlText;
                 switch(ControlSource){
                     case "registered":text+="    ·    登记地址";break;
+                    case "cached":text+="    ·    已验证的本地缓存";break;
                     case "discovered":text+="    ·    临时发现的地址";break;
                     case "inbound":text+="    ·    对端主动连接";break;
                 }
@@ -98,7 +99,8 @@ namespace Norain {
         public int Port, HTTPS;
     }
     public sealed class Snapshot {
-        public bool AutomaticExit;
+        public bool AutomaticExit, StartupSupported, HasProxyPolicy, LegacyProxy, AutoProxy, ProxyPending, RequestTunnel, AutoProvider, RegisteredProvider;
+        public string StartupStatus;
         public string SelectedExit,SelectionReason,PhysicalInterface,BypassError,ProxyPreferenceError;
         public string Badge, Summary, TunName;
         public string Device, IP, Owner, Mode, Rules, ProxyStats, ExitName, ExitInterface;
@@ -129,7 +131,14 @@ namespace Norain {
         Process child;
         volatile bool disposed;
         public readonly string Folder;
-        public readonly bool Attach;
+        public readonly bool Attach,SkipAutoTun;
+        int resumedPID;
+        internal bool Resumed {get{return resumedPID>0;}}
+        internal void StopResumed(){
+            if(Resumed&&!Ended){
+                Task.Run(()=>RunEmbeddedCLI(new[]{"-dir",Folder,"upgrade","stop","-pid",resumedPID.ToString()})).GetAwaiter().GetResult();
+            }
+        }
         public bool Ended,CleanShutdown;
         public Host(string[] args) {
             var opts=new List<string>();
@@ -138,6 +147,7 @@ namespace Norain {
                     if(++i==args.Length||string.IsNullOrWhiteSpace(args[i]))throw new ArgumentException("请在 -dir 后指定配置目录。");
                     Folder=Path.GetFullPath(args[i]);
                 }
+                else if(args[i]=="-skip-auto-tun")SkipAutoTun=true;
                 else if(args[i]=="-attach") Attach=true;
                 else if(args[i]!="-login") opts.Add(args[i]);
             }
@@ -170,7 +180,7 @@ namespace Norain {
         }
         // Extract only the three embedded, hash-pinned runtime components.
         // A new build gets an independent cache so running versions coexist.
-        static string Install(){
+        internal static string Install(){
             var asm=Assembly.GetExecutingAssembly();
             string[] names={"frontend.exe","norain3.exe","wintun.dll"};
             var resources=asm.GetManifestResourceNames();
@@ -214,7 +224,13 @@ namespace Norain {
             string exe=await Task.Run((Func<string>)Install);
             networkCLI=Path.Combine(Path.GetDirectoryName(exe),"norain3.exe");
             if(disposed)throw new ObjectDisposedException("Norain");
-            var args=new[]{Folder,Attach?"attach":"start"}.Concat(options).Select(Arg);
+            if(!Attach&&!Program.Recovering&&File.Exists(Path.Combine(Folder,"control.key"))){
+                var previous=await RunEmbeddedCLI(new[]{"-dir",Folder,"desktop-resume"});
+                if(!int.TryParse(previous.Trim(),out resumedPID)||resumedPID<0)throw new IOException("无法核对静默节点。");
+            }
+            if(disposed)throw new ObjectDisposedException("Norain");
+            var args=Resumed?new[]{Folder,"resume",resumedPID.ToString()}.Select(Arg):
+                new[]{Folder,Attach?"attach":"start"}.Concat(options).Select(Arg);
             var start=new ProcessStartInfo(exe,string.Join(" ",args)){
                 CreateNoWindow=true,UseShellExecute=false,RedirectStandardInput=true,RedirectStandardOutput=true,
                 StandardOutputEncoding=new UTF8Encoding(false),WindowStyle=ProcessWindowStyle.Hidden

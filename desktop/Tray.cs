@@ -34,6 +34,47 @@ namespace Norain {
     sealed partial class Shell {
         NotifyIcon tray;
         bool quitting;
+        CheckBox silentExit;
+        ToolStripItem exitTray,stopTray;
+        const string trayPreference="desktop-tray-exit";
+        internal bool StopOnExit;
+        void LoadTrayExit(){
+            bool silent=host.Attach;
+            if(!host.Attach){
+                try{
+                    var value=File.ReadAllText(Path.Combine(host.Folder,trayPreference));
+                    if(value!="silent"&&value!="stop")throw new InvalidDataException("托盘退出偏好异常，默认停止节点。");
+                    silent=value=="silent";
+                }catch(FileNotFoundException){}catch(Exception ex){Note(ex.Message,true);}
+            }
+            silentExit.Checked=silent;
+            silentExit.Enabled=!host.Attach;
+            exitTray.Text=host.Attach?"退出管理窗口（保留已有节点）":silent?"退出界面，保留静默节点":"退出并停止节点";
+            exitTray.Enabled=true;
+            stopTray.Visible=silent&&!host.Attach;
+        }
+        void SaveTrayExit(){
+            if(host.Attach||busy)return;
+            try{
+                ReconnectPreference.Write(host.Folder,trayPreference,silentExit.Checked?"stop":"silent",
+                    File.Exists(Path.Combine(host.Folder,trayPreference)));
+                LoadTrayExit();
+                Note(silentExit.Checked?"退出托盘后节点将继续运行。再次打开桌面即可接回。":"退出托盘时将停止节点。");
+            }catch(Exception ex){Note(ex.Message,true);}
+        }
+        async void ExitTray(bool silent){
+            if(closing)return;
+            if(busy){RestoreWindow();Note("请等待当前操作结束。");return;}
+            if(host.Attach){Quit();return;}
+            if(!silent){StopOnExit=true;Quit();return;}
+            busy=true;WaitFor("正在切换为无界面运行…");
+            try{
+                var reply=await host.Request(new{Action="desktop-detach"});
+                if(reply.Message!="silent")throw new IOException("节点未确认静默运行，已保留管理窗口。");
+                if(!closing)Quit();
+            }catch(Exception ex){if(!closing){RestoreWindow();Note(ex.Message,true);}}
+            finally{busy=false;if(!closing)WaitFor(null);}
+        }
         string pendingFiles="";
         internal void RestoreWindow(){
             if(closing||IsDisposed)return;
@@ -50,7 +91,10 @@ namespace Norain {
             menu.Items.Add("打开 "+host.NetworkLabel,null,(s,e)=>RestoreWindow());
             menu.Items.Add("管理多个网络",null,(s,e)=>{RestoreWindow();if(networkSwitcher.Enabled)ManageNetworks();});
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add(host.Attach?"退出管理窗口（保留已有节点）":"退出并停止节点",null,(s,e)=>Quit());
+            exitTray=menu.Items.Add("正在启动…",null,(s,e)=>ExitTray(silentExit.Checked));
+            exitTray.Enabled=false;
+            stopTray=menu.Items.Add("退出并停止节点",null,(s,e)=>ExitTray(false));
+            stopTray.Visible=false;
             tray=new NotifyIcon{Icon=Icon,Text="Norain · "+host.NetworkLabel,ContextMenuStrip=menu,Visible=true};
             tray.MouseDoubleClick+=(s,e)=>{if(e.Button==MouseButtons.Left)RestoreWindow();};
             tray.BalloonTipClicked+=(s,e)=>{RestoreWindow();Tab(2);};

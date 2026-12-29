@@ -75,7 +75,7 @@ namespace Norain {
             traffic=Txt(members,"",22,252,800,40,13,false,Muted);
             Btn(members,"发送文件",22,311,113,()=>WithPeer(m=>{Tab(2);to.Text=m.Name;}),true);
             Btn(members,"连接诊断",146,311,113,PeerDetail);
-            remove=Btn(members,"移除成员",706,311,122,()=>WithPeer(m=>{if(Ask("确认移除 "+m.Name+"？"))Act(new{Action="remove",Name=m.Name});}));
+            remove=Btn(members,"移除成员",706,311,122,()=>WithPeer(m=>{if(Ask("确认移除 "+m.Name+"？"+(state.LegacyProxy?"\n旧策略将在系统网卡启动时恢复，缺少出口可能导致断网。建议先停止代理。":state.Mode!=""||state.AutoProxy?"\n成员表更新会重建连接。若没有可用出口，代理不会自动接管，系统将使用原网络。":"")))Act(new{Action="remove",Name=m.Name});}));
             remove.ForeColor=Red;
         }
         void WithPeer(Action<Peer> action){

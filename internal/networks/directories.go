@@ -88,7 +88,7 @@ func checkFiles(dir string) error {
 		case "device.key", "provider.key", "control.key", "network.nri", "membership.guard",
 			"core.lock", "write.lock", "node-errors.log", "status.json", "networks-run.json",
 			"proxy-settings.json", "transfers.json", "manual-proxy-lease.json", "dns-lease.json",
-			"routes-recovery.json", "desktop-reconnect", "desktop-retry", "tun-name.txt", "enhanced-rules.txt":
+			"routes-recovery.json", "desktop-reconnect", "desktop-tray-exit", "provider-paused", "control-cache.json", "desktop-retry", "tun-name.txt", "enhanced-rules.txt":
 		default:
 			continue
 		}

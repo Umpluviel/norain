@@ -10,7 +10,7 @@ const os=require('node:os')
 const path=require('node:path')
 const readline=require('node:readline')
 
-async function attached(t,fields={}){
+async function attached(t,fields={},args=['attach']){
   const folder=fs.mkdtempSync(path.join(os.tmpdir(),'norain-attach-'))
   let requests=0
   const server=http.createServer((req,res)=>{
@@ -26,7 +26,7 @@ async function attached(t,fields={}){
     Addr:'127.0.0.1:'+server.address().port,Token:token,...fields
   }))
   save('a'.repeat(48))
-  const p=spawn(process.execPath,[path.join(__dirname,'frontend.cjs'),folder,'attach'],{windowsHide:true,stdio:['pipe','pipe','inherit']})
+  const p=spawn(process.execPath,[path.join(__dirname,'frontend.cjs'),folder,...args],{windowsHide:true,stdio:['pipe','pipe','inherit']})
   const output=readline.createInterface({input:p.stdout})[Symbol.asyncIterator]()
   const read=async()=>JSON.parse((await output.next()).value)
   t.after(async()=>{
@@ -69,3 +69,18 @@ test('an attached window does not follow a replaced node',{timeout:10000},async 
   assert.equal(reply.CleanShutdown,true)
   assert.equal(app.requests(),0)
 })
+
+test('resume binds to the original silent desktop core',{timeout:10000},async t=>{
+  const app=await attached(t,{PID:45,DesktopHost:true},['resume','45'])
+  assert.equal((await app.state()).Message,'OK')
+  app.rotate()
+  assert.equal((await app.state()).Ended,true)
+  assert.equal(app.requests(),1)
+})
+for(const fields of [{PID:46,DesktopHost:true},{PID:45,DesktopHost:false}]){
+  test('resume rejects a different PID or independent node '+JSON.stringify(fields),{timeout:10000},async t=>{
+    const app=await attached(t,fields,['resume','45'])
+    assert.match(app.hello.Error,/静默节点/)
+    assert.equal(app.requests(),0)
+  })
+}

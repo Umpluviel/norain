@@ -34,7 +34,7 @@ $versions = @{
     '3.0.0' = Read-Host '3.0.0 目录'
     '3.0.1' = Read-Host '3.0.1 目录'
 }
-$candidate = Read-Host '3.2.0 产物目录'
+$candidate = Read-Host '3.3.0 产物目录'
 ./tests/windowsguest/Run.ps1 @common -Action Test -Baseline Unicode -Output "$lab/unicode" -ParentDirectory "$lab/base" -Candidate $candidate
 foreach ($v in '3.0.0','3.0.1') {
     $inputs = @{ Action='Test'; Previous=$versions[$v]; Candidate=$candidate; Baseline=$v; ParentDirectory="$lab/base" }

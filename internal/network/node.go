@@ -28,6 +28,7 @@ var ErrUpdated = errors.New("signed membership updated, restart required")
 
 type Options struct {
 	ProgramVersion string
+	CacheDir       string
 	ControlRetry   func() (automatic, manual bool)
 	TunName        string
 	Listen         string
@@ -44,6 +45,7 @@ type Options struct {
 }
 
 type Node struct {
+	cacheDirty   bool
 	physical     atomic.Pointer[net.Interface]
 	Tunnel       *tunnel.Tunnel
 	ctx          context.Context
@@ -241,6 +243,7 @@ func Start(ctx context.Context, k identity.Keys, r identity.Roster, opt Options)
 	if e != nil {
 		return nil, e
 	}
+	n.loadCache()
 	success = true
 	if ln != nil {
 		go n.serve(ln)
@@ -288,6 +291,7 @@ func (n *Node) cleanup() {
 func (n *Node) run() {
 	defer close(n.done)
 	defer n.cleanup()
+	defer n.flushCache()
 	t := time.NewTicker(200 * time.Millisecond)
 	defer t.Stop()
 	previous := time.Now()
@@ -306,6 +310,7 @@ func (n *Node) run() {
 				n.maintain(now, wake)
 			}
 			if ticks%5 == 0 {
+				n.flushCache()
 				n.checkLocalAddresses()
 				n.announce()
 			}
@@ -489,7 +494,7 @@ func (n *Node) Status() []Status {
 			}
 			row := Status{Name: m.Name, IP: m.IP, Control: n.links[m.IP] != nil, Path: "unreachable", Diagnostic: n.diagnostics[m.IP]}
 			plan := n.control[m.IP]
-			plan.describe(&row, n.autoControl, m.Address != "" || n.confirmedHint(m.IP, now), now.After(n.expiry[m.IP]))
+			plan.describe(&row, n.autoControl, plan.cachedTarget(m.Address, now) != "" || n.confirmedHint(m.IP, now), now.After(n.expiry[m.IP]))
 			if plan.incompatible {
 				row.Negotiation = "incompatible"
 			}

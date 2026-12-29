@@ -103,7 +103,7 @@ namespace NorainLab {
 
 function Copy-NorainTestPackage([string]$Source,[string]$Output,[string]$Release) {
     $ErrorActionPreference = 'Stop'
-    $version = if ($Release -eq 'candidate') { '3.2.0' } else { $Release }
+    $version = if ($Release -eq 'candidate') { '3.3.0' } else { $Release }
     if ($Release -notin '3.0.0','3.0.1','candidate') { throw 'Unexpected release' }
     $null = New-Item -ItemType Directory -Path $Output
     $manifest = Get-Content -Encoding UTF8 -LiteralPath (Join-Path $Source 'SHA256SUMS.txt')

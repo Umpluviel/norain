@@ -8,7 +8,7 @@ using System.Windows.Forms;
 
 namespace Norain {
     internal static class Program {
-        internal const string Version="3.2.0";
+        internal const string Version="3.3.0";
         // During handoff the installer waits for an actual healthy core.
         // A modal startup error in the tray would prevent automatic rollback.
         internal static readonly string Restore=Environment.GetEnvironmentVariable("NORAIN_UPGRADE_RESTORE");
@@ -17,23 +17,39 @@ namespace Norain {
             Environment.ExitCode=1;
             if(!Recovering)MessageBox.Show(error,"Norain 启动失败",MessageBoxButtons.OK,MessageBoxIcon.Warning);
         }
+        static void Maintain(string profile,string action){
+            var core=Path.Combine(Path.GetDirectoryName(Host.Install()),"norain3.exe");
+            var root=action.StartsWith("recover",StringComparison.Ordinal)?"":" -root "+Host.Arg(AppDomain.CurrentDomain.BaseDirectory);
+            var args="-dir "+Host.Arg(profile)+" "+action+root+" -apply -ui";
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(core,args){UseShellExecute=true,WindowStyle=System.Diagnostics.ProcessWindowStyle.Hidden,Verb="runas"});
+        }
         [STAThread] static void Main(string[] args) {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.ThreadException+=(s,e)=>MessageBox.Show(e.Exception.Message,"Norain");
             try {
-                bool restart;
+                if(args.Length==1&&args[0]=="-uninstall"){
+                    var action=MaintenanceMenu.Choose(null,true,false);
+                    if(action!=null)Maintain(Host.DefaultFolder(AppDomain.CurrentDomain.BaseDirectory),action);
+                    return;
+                }
+                bool restart,userspace;
+                string maintenance=null,folder=null;
                 using(var host=new Host(args)) using(var session=new DesktopSession(host.Folder)){
                     if(!session.First)return;
                     using(var form=new Shell(host)){
                         form.Load+=(s,e)=>session.Listen(form);
-                        Application.Run(form);restart=form.RequestTun;
+                        Application.Run(form);restart=form.RequestTun;userspace=form.RequestUserspace;maintenance=form.Maintenance;folder=host.Folder;
+                        if(restart||userspace||(maintenance!=null&&maintenance!="recover -force")||form.StopOnExit)host.StopResumed();
                     }
                 }
+                if(maintenance!=null){Maintain(folder,maintenance);return;}
+                var plain=args.Where(x=>x!="-tun"&&x!="-skip-auto-tun").Concat(new[]{"-skip-auto-tun"}).Select(Host.Arg);
+                if(userspace)System.Diagnostics.Process.Start(Application.ExecutablePath,string.Join(" ",plain));
                 if(restart){
                     var next=args.Where(x=>x!="-tun").Concat(new[]{"-tun"}).Select(Host.Arg);
                     try{System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Application.ExecutablePath,string.Join(" ",next)){UseShellExecute=true,Verb="runas"});}
-                    catch(System.ComponentModel.Win32Exception){System.Diagnostics.Process.Start(Application.ExecutablePath,string.Join(" ",args.Select(Host.Arg)));}
+                    catch(System.ComponentModel.Win32Exception){System.Diagnostics.Process.Start(Application.ExecutablePath,string.Join(" ",plain));}
                 }
             }
             catch(Exception e){StartupFailure(e.Message);}
@@ -54,7 +70,51 @@ namespace Norain {
         static readonly Color Sea=Color.FromArgb(18,59,63);
         readonly Host host;
         CheckBox login;
-        public bool RequestTun;
+        public bool RequestTun,RequestUserspace;
+        public string Maintenance;
+        void BeginMaintenance(bool menu){
+            if(busy){Note("请先结束当前操作。",true);return;}
+            if(menu){
+                bool installed=host.IsPrimary&&File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"norain.profile"));
+                Maintenance=MaintenanceMenu.Choose(this,installed,host.Attach);
+                if(Maintenance==null)return;
+            }else{
+                if(host.Attach){Note("请先退出独立节点，或在卸载与恢复中选择强制恢复。",true);return;}
+                if(!Ask("将退出当前节点，恢复系统网络并关闭代理自动接管。继续？"))return;
+                Maintenance="recover";
+            }
+            Quit();
+        }
+        bool prompted;
+        ProgressBar waiting;
+        async void ToggleTunnel(){
+            if(busy||host.Attach)return;
+            if(state==null||!state.System){RestartTun();return;}
+            if(!Ask("将停止代理、恢复系统网络并重新启动为用户态节点。现有连接会中断，保留设备和成员信息。是否继续？"))return;
+            busy=true;WaitFor("正在停止代理并释放系统网卡…");
+            try{
+                await host.Request(new{Action="stop"});
+                RequestUserspace=true;Quit();
+            }catch(Exception ex){Note(ex.Message,true);}
+            finally{busy=false;if(!closing)WaitFor(null);}
+        }
+        void WaitFor(string label){
+            waiting.Visible=label!=null;
+            if(label!=null){Note(label);clearAt=DateTime.MaxValue;waiting.Update();message.Update();}
+            else if(clearAt==DateTime.MaxValue)clearAt=DateTime.MinValue;
+        }
+        static string Operation(object q){
+            var p=q.GetType().GetProperty("Action");
+            switch(p==null?"":p.GetValue(q,null) as string){
+                case "use":return "正在验证出口并启用代理…";
+                case "stop":return "正在恢复系统网络…";
+                case "measure":return "正在测试授权出口…";
+                case "withdraw":case "resume-provider":case "provide":return "正在更新本机出口…";
+                case "send":return "正在校验文件并创建传输任务…";
+                case "join":case "invite":case "remove":case "leave":return "正在更新网络成员…";
+                default:return "正在处理，请稍候…";
+            }
+        }
         void RestartTun(){
             if(!CanStartTun())return;
             if(host.Attach||!Ask("将停止当前节点，并请求管理员权限启用系统网卡。现有连接将中断。若已保存启用中的代理设置，重启后将尝试恢复。是否继续？"))return;
@@ -154,7 +214,7 @@ namespace Norain {
         }
         async void Act(object request,Action<Reply> done=null){
             if(busy){Note("请等待当前操作完成");return;}
-            busy=true;
+            busy=true;WaitFor(Operation(request));
             try{
                 var r=await host.Request(request);
                 if(closing)return;
@@ -163,7 +223,7 @@ namespace Norain {
             }catch(Exception e){
                 if(!closing&&host.CleanShutdown)Quit();
                 else if(!closing)MessageBox.Show(this,e.Message,"Norain",MessageBoxButtons.OK,MessageBoxIcon.Warning);
-            }finally{busy=false;}
+            }finally{busy=false;if(!closing)WaitFor(null);}
             if(!closing)await RefreshState();
         }
         void Tab(int n){
@@ -204,15 +264,17 @@ namespace Norain {
             title=Txt(this,tabs[0],232,20,285,56,26,true);
             chip=Txt(this,"连接中",738,28,350,40,14,true,Accent);chip.TextAlign=ContentAlignment.MiddleRight;chip.Anchor=RightTop;
             message=Txt(this,"",232,692,858,32,13,false,Muted);message.Anchor=AnchorStyles.Bottom|AnchorStyles.Left|AnchorStyles.Right;
+            waiting=Add(this,new ProgressBar{Style=ProgressBarStyle.Marquee,MarqueeAnimationSpeed=22,Visible=false,AccessibleName="当前操作进行中"},232,685,858,5);
             NetworkPage();ProxyPage();FilesPage();Tab(0);
             SetUpTray();
             timer.Tick+=async(s,e)=>await RefreshState();
             Shown+=async(s,e)=>{
                 try{
                     if(Program.Restore=="tray")Hide();
-                    var view=await host.Start();if(closing)return;
+                    WaitFor("正在启动本地核心…");var view=await host.Start();if(closing)return;
                     networkSwitcher.Enabled=true;
                     ShowCoreVersion(view);
+                    LoadTrayExit();
                     if(view.DesktopReconnect)RefreshPreference();
                     else retryStatus.Text="当前核心未声明支持重连设置。请升级核心后再使用这些选项。";
                     for(int i=0;i<tabs.Length;i++){tabs[i]=view.Pages[i];nav[i].Text="          "+tabs[i];}
@@ -224,7 +286,7 @@ namespace Norain {
                     if(host.IsPrimary)try{login.Checked=(await host.Request(new{Action="startup",Name="status"})).Message=="on";login.Enabled=true;}
                     catch(Exception err){Note(err.Message,true);}
 #endif
-                    await RefreshState();if(closing)return;timer.Start();
+                    WaitFor(null);await RefreshState();if(closing)return;timer.Start();
 #if UITEST
                     await CapturePages();
 #else
@@ -243,10 +305,17 @@ namespace Norain {
                 if(state!=null)state.Normalize();
                 health.Text=state==null?"●   等待入网":"●   节点运行中";
                 chip.Text=state==null?"尚未加入网络":state.Badge;
-                UpdateNetwork();UpdateProxy();UpdateFiles();UpdateTray();
+                UpdateNetwork();UpdateProxy();UpdateFiles();UpdateTray();UpdateStartup();
+                waiting.Visible=busy||(state!=null&&state.ProxyPending);
+#if !UITEST
+                if(!busy&&!prompted&&!host.Attach&&!host.Resumed&&!host.SkipAutoTun&&!Program.Recovering&&state!=null&&state.RequestTunnel&&!state.System){
+                    prompted=true;
+                    if(CanStartTun()){RequestTun=true;Close();return;}
+                }
+#endif
                 if(clearAt<DateTime.Now){
                     message.ForeColor=Red;
-                    message.Text=state!=null&&!string.IsNullOrEmpty(state.ProxyPreferenceError)?"代理设置异常，请在“网络代理”中查看原因。":"";
+                    message.Text=state!=null&&!string.IsNullOrEmpty(state.ProxyPreferenceError)?"代理设置异常，请在“网络代理”中查看原因。":state==null?"":state.StartupStatus??"";
                 }
             }catch(Exception ex){if(!closing){health.Text="●   已断开";Note(ex.Message,true);if(host.Ended){
                 if(state==null&&!host.CleanShutdown)Program.StartupFailure(ex.Message);

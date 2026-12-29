@@ -22,6 +22,9 @@ jobs:
       - run: go test -count=1 -timeout=180s ./...
       - run: go build -trimpath -o norain3.exe ./cmd/norain
       - run: ./norain3.exe version
+      - name: Prepare and revise release notes offline
+        shell: pwsh
+        run: ./tests/release-notes.ps1
       - name: Windows update notices without a live node
         if: runner.os == 'Windows'
         shell: pwsh

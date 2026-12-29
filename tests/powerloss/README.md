@@ -9,7 +9,7 @@
 在 PowerShell 中将 `$build` 设为待验收的构建目录。摘要来自已核对的发布清单。
 
 ```powershell
-$build = Read-Host '3.2.0 产物目录'
+$build = Read-Host '3.3.0 产物目录'
 $file = 'Norain3-Setup-linux-amd64'
 $matchesForSetup = @(Get-Content -LiteralPath "$build/SHA256SUMS.txt" |
     Where-Object { $_ -match '^[0-9a-f]{64}\s+Norain3-Setup-linux-amd64$' })

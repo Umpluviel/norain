@@ -24,6 +24,7 @@ namespace Norain {
                 string target=null;
                 Shell.PopulateReleaseDialog(d,r,page=>target=page);
                 var buttons=d.Controls.OfType<Button>().ToArray();
+                Check(d.Controls.OfType<Label>().Any(b=>b.Text.Contains(required?"必要更新":"可选更新")),"missing publisher policy");
                 Check(buttons.Length==2&&((Button)d.CancelButton).Text==(required?"返回托盘":"暂不更新"),"wrong dismissal");
                 Check(((Button)d.AcceptButton).Text=="前往更新","missing release action");
                 Check(d.Controls.OfType<Label>().Any(b=>b.Text.Contains(version)&&b.Text.Contains(Program.Version)),"version pair missing");
@@ -53,8 +54,8 @@ namespace Norain {
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 var folder=args.Length==0?null:args[0];
-                CheckDialog(false,"3.9.1","v3.9.1",folder);
-                CheckDialog(true,"4.0.0","4.0.0",folder);
+                CheckDialog(true,"3.9.1","v3.9.1",folder);
+                CheckDialog(false,"4.0.0","4.0.0",folder);
                 Console.WriteLine("PASS optional and required prompts, actions and official release URLs.");
                 return 0;
             }catch(Exception e){Console.Error.WriteLine(e);return 1;}

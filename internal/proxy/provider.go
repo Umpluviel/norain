@@ -53,6 +53,7 @@ type Provider struct {
 	file          string
 	mu            sync.RWMutex
 	cfg           Config
+	startupError  string
 	stop          context.CancelFunc
 	listeners     []net.Listener
 	virtual       *virtualListener
@@ -169,9 +170,10 @@ func NewProvider(ctx context.Context, t *tunnel.Tunnel, r identity.Roster, dir s
 			return nil, e
 		}
 	}
-	if cfg.Port != 0 {
+	if cfg.Port != 0 && p.autoStart() {
 		if e = p.start(cfg); e != nil {
-			return nil, e
+			p.close()
+			p.startupError = "本机出口启动失败，请检查网卡、端口及公网配置后重试：" + e.Error()
 		}
 	}
 	p.syncFirewall(false)
@@ -323,6 +325,7 @@ func (p *Provider) Configure(port uint16, name, iface string, ids []string, pub 
 	if e == nil {
 		e = identity.Write(p.file, next)
 		if e == nil {
+			p.startupError = ""
 			p.syncFirewall(false)
 		}
 	}

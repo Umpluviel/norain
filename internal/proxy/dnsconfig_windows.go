@@ -61,6 +61,7 @@ if ($owned.Count -eq 1) {
       ($ruleID -and $r.Name -ne $ruleID) -or
       $r.Name -notmatch '^\{?[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}\}?$') { throw 'Norain DNS rule changed. Original rule preserved.' }
   Remove-DnsClientNrptRule -Name $r.Name -Force
+  if (@(Get-DnsClientNrptRule | Where-Object { $_.Comment -ceq $owner }).Count) { throw 'Norain DNS rule remains after cleanup.' }
   Clear-DnsClientCache
 }
 `
@@ -84,6 +85,12 @@ func readDNSLease(path string) (dnsLease, error) {
 func recoverDNS(path string, expected *dnsLease, run func(string) (string, error)) error {
 	current, err := readDNSLease(path)
 	if os.IsNotExist(err) {
+		// The live callback still knows the owner even when the profile
+		// disappeared. Do not use this fallback for an invalid/replaced file.
+		if expected != nil && expected.valid() {
+			_, err = run(expected.script(false))
+			return err
+		}
 		return nil
 	}
 	if err != nil {

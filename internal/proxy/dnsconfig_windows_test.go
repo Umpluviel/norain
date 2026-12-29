@@ -57,6 +57,27 @@ func TestDNSLeaseRecovery(t *testing.T) {
 	}
 }
 
+func TestActiveDNSLeaseMissingJournal(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "dns-lease.json")
+	calls := 0
+	const id = "{7482deb5-80e4-4b7e-9f00-93908cf43e24}"
+	undo, err := configureDNSLease(path, "norain3", "198.18.0.53", func(s string) (string, error) {
+		if strings.Contains(s, "Remove-DnsClientNrptRule") && strings.Contains(s, id) {
+			calls++
+		}
+		return id, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err = undo(); err != nil || calls != 1 {
+		t.Fatal(err, calls)
+	}
+}
+
 func TestDNSLeaseAcquireFailure(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "dns-lease.json")
 	count := 0

@@ -42,9 +42,19 @@ func releaseNumbers(s string) ([3]uint64, bool) {
 	return numbers, true
 }
 
+// Only an explicit, unambiguous first line in the official release notes
+// can restrict the desktop. Never infer a requirement from a version jump,
+// a changelog example, or a previous release.
+func requiredUpdate(notes string) bool {
+	notes = strings.TrimSpace(strings.TrimPrefix(notes, "\ufeff"))
+	header, rest, _ := strings.Cut(notes, "\n")
+	return strings.TrimSpace(header) == "<!-- norain-update: required -->" &&
+		!strings.Contains(strings.ToLower(rest), "norain-update:")
+}
+
 // Only the local build may be a prerelease. A stable release with the
 // same three numbers outranks it. Build metadata never affects ordering.
-func compareRelease(current, tag string) latestReport {
+func compareRelease(current, tag, notes string) latestReport {
 	result := latestReport{Current: current, Status: "unavailable"}
 	local, _, _ := strings.Cut(current, "+")
 	local, _, preview := strings.Cut(local, "-")
@@ -55,13 +65,12 @@ func compareRelease(current, tag string) latestReport {
 		return result
 	}
 	result.Latest, result.Tag = latest, tag
-	switch {
-	case b[0] > a[0]:
-		result.Status = "required"
-	case slices.Compare(b[:], a[:]) > 0 || a == b && preview:
+	result.Status = "current"
+	if slices.Compare(b[:], a[:]) > 0 || a == b && preview {
 		result.Status = "optional"
-	default:
-		result.Status = "current"
+		if requiredUpdate(notes) {
+			result.Status = "required"
+		}
 	}
 	return result
 }
@@ -92,6 +101,7 @@ func queryLatest() latestReport {
 	var release struct {
 		Tag        string `json:"tag_name"`
 		URL        string `json:"html_url"`
+		Body       string `json:"body"`
 		Draft      *bool  `json:"draft"`
 		Prerelease *bool  `json:"prerelease"`
 	}
@@ -99,7 +109,7 @@ func queryLatest() latestReport {
 		release.Prerelease == nil || *release.Prerelease || release.URL != releasePage+release.Tag {
 		return unavailable
 	}
-	return compareRelease(version, release.Tag)
+	return compareRelease(version, release.Tag, release.Body)
 }
 
 func latestCommand(args []string, out io.Writer) error {
@@ -120,7 +130,7 @@ func latestCommand(args []string, out io.Writer) error {
 	}
 	message := "当前无需更新"
 	if report.Status == "required" {
-		message = "跨主版本，需要强制更新"
+		message = "发布者已将此版本标为必要更新"
 	} else if report.Status == "optional" {
 		message = "有可选更新"
 	}

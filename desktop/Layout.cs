@@ -184,6 +184,7 @@ namespace Norain {
                 }
                 Put(title,pageX,shortScreen?7:18,180,52);
                 Put(chip,pageX+180,shortScreen?14:25,content-181,40);
+                Put(waiting,pageX,H-(shortScreen?39:52),content,4);
                 Put(message,pageX,H-(shortScreen?36:47),content,31);
                 var scrolls=pages.Select(p=>-p.AutoScrollPosition.Y).ToArray();
                 foreach(var p in pages){
@@ -213,8 +214,8 @@ namespace Norain {
                 Fit(exit.Parent,0,0,stack?width:half);
                 Fit(nodeName.Parent,stack?0:half+16,stack?580:0,stack?width:width-half-16);
                 int offset=width<790?56:0;
-                Fit(startSettings,0,0,width); Fit(linkSettings,0,160,width); Fit(sources.Parent,0,0,width,offset);
-                Fit(versionSettings,0,448,width);
+                Fit(startSettings,0,0,width); Fit(linkSettings,0,342,width); Fit(sources.Parent,0,0,width,offset);
+                Fit(versionSettings,0,630,width);
                 Fit(jobs.Parent,0,228+offset,width,Math.Max(0,extra-offset));
                 for(int i=0;i<tabs.Length;i++){
                     pages[i].ResumeLayout(true);pages[i].AutoScrollPosition=new Point(0,scrolls[i]);

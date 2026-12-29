@@ -35,6 +35,16 @@ func AcquireSystem(name string) (*Lease, error) {
 	return acquire(systemKey, name, inspect)
 }
 
+// AcquireRecovery requires the same exclusive lease, but a stale route
+// is precisely what recovery is intended to remove. It never creates a TUN.
+func AcquireRecovery() (*Lease, error) {
+	release, err := reserve(systemKey)
+	if err != nil {
+		return nil, fmt.Errorf("系统网卡仍由其他实例占用: %w", err)
+	}
+	return &Lease{sync.OnceValue(release)}, nil
+}
+
 func acquire(key, name string, check func(string) error) (*Lease, error) {
 	if name == "" {
 		name = tunnel.InterfaceName

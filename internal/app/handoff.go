@@ -246,7 +246,7 @@ func (a *Runtime) createHandoffPreference(q Request) error {
 	pending := filepath.Join(tmp, proxySettingsFile)
 	defer os.Remove(pending)
 	writer := Runtime{dir: tmp, ruleBindings: a.ruleBindings}
-	if err := writer.savePreference(q); err != nil {
+	if err := writer.persistPreference(q, true); err != nil {
 		return err
 	}
 	if err := os.Link(pending, filepath.Join(a.dir, proxySettingsFile)); err != nil {

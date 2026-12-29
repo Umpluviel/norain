@@ -14,7 +14,7 @@ namespace Norain {
             throw new InvalidDataException("desktop-reconnect 内容无效，已保留原文件。");
         }
         // Publish a complete value. A concurrent first launch must not replace an existing choice.
-        static void Write(string dir,string name,string value,bool replace){
+        internal static void Write(string dir,string name,string value,bool replace){
             string path=Path.Combine(dir,name);
             string tmp=Path.Combine(dir,".norain-"+Guid.NewGuid().ToString("N"));
             try{
@@ -34,14 +34,25 @@ namespace Norain {
     }
     sealed partial class Shell {
         Card startSettings,linkSettings,versionSettings;
-        CheckBox retry;
+        CheckBox retry,proxyStartup,providerStartup;
+        Button resumeProvider;
+        void UpdateStartup(){
+            bool ok=state!=null&&state.StartupSupported;
+            bool legacy=ok&&state.LegacyProxy;
+            proxyStartup.CheckState=legacy?CheckState.Indeterminate:ok&&state.AutoProxy?CheckState.Checked:CheckState.Unchecked;
+            proxyStartup.Text=legacy?"旧策略随系统网卡启动，出口离线时阻止代理流量。点击关闭":"启动时如果代理可用则启动代理";
+            proxyStartup.Enabled=ok&&state.HasProxyPolicy&&!busy;
+            providerStartup.Checked=ok&&state.AutoProvider;
+            providerStartup.Enabled=ok&&state.RegisteredProvider&&!busy;
+            resumeProvider.Enabled=ok&&state.RegisteredProvider&&state.Port==0&&!busy;
+        }
         Button retryNow;
         Label retryStatus,coreStatus;
         void ShowCoreVersion(Reply view){
             var name=string.IsNullOrWhiteSpace(view.CoreVersion)?"版本未声明":view.CoreVersion;
             coreStatus.Text="桌面  "+Program.Version+"    ·    核心  "+name+"    ·    "+
                 (view.DesktopAPI==0?"基础管理接口":"管理接口  "+view.DesktopAPI)+
-                "\n"+(host.Attach?"正在管理独立节点。":"当前节点由桌面启动。")+"双击网络成员可查看对端版本及协商结果。";
+                "\n"+(host.Attach?"正在管理独立节点。":host.Resumed?"已接回静默节点。":"当前节点由桌面启动。")+"双击网络成员可查看对端版本及协商结果。";
         }
         void RefreshPreference(){
             try{
@@ -53,9 +64,19 @@ namespace Norain {
             }catch(Exception ex){retry.Enabled=retryNow.Enabled=false;retryStatus.Text=ex.Message;}
         }
         void SettingsPage(){
-            startSettings=Box(pages[3],0,0,850,142,"启动与后台");
-            Txt(startSettings,host.Attach?"退出管理窗口后，独立启动的节点仍会运行。":"关闭窗口后留在托盘运行。要停止节点，请从托盘退出。",22,91,804,38,14,false,Muted);
-            linkSettings=Box(pages[3],0,160,850,270,"组网连接");
+            startSettings=Box(pages[3],0,0,850,324,"启动与后台");
+            proxyStartup=Add(startSettings,new CheckBox{Text="启动时如果代理可用则启动代理",AutoCheck=false,Enabled=false,Cursor=Cursors.Hand,ForeColor=Ink},22,90,797,32);
+            providerStartup=Add(startSettings,new CheckBox{Text="启动时自动配置本机出口",AutoCheck=false,Enabled=false,Cursor=Cursors.Hand,ForeColor=Ink},22,128,520,32);
+            resumeProvider=Btn(startSettings,"恢复本机出口",585,126,236,()=>Act(new{Action="resume-provider"}));
+            resumeProvider.Enabled=false;
+            proxyStartup.Click+=(s,e)=>Act(new{Action="startup-proxy",Name=proxyStartup.Checked?"off":"on"},r=>Note(r.Message));
+            providerStartup.Click+=(s,e)=>Act(new{Action="startup-provider",Name=providerStartup.Checked?"off":"on"},r=>Note("已保存，下次启动生效。当前共享保持不变。"));
+            Txt(startSettings,"先使用一次代理保存策略，启动时验证出口后请求网卡权限。仅已注册出口可自动恢复共享。",22,166,804,48,14,false,Muted);
+            silentExit=Add(startSettings,new CheckBox{Text=host.Attach?"退出管理窗口后保留独立节点":"退出托盘时仅关闭界面，让节点静默运行（不勾选则停止节点）",Enabled=false,AutoCheck=false,ForeColor=Ink,Cursor=Cursors.Hand},22,216,804,44);
+            silentExit.Click+=(s,e)=>SaveTrayExit();
+            Btn(startSettings,"一键恢复网络",22,268,350,()=>BeginMaintenance(false),true);
+            Btn(startSettings,"卸载与恢复",431,268,350,()=>BeginMaintenance(true));
+            linkSettings=Box(pages[3],0,342,850,270,"组网连接");
             retry=Add(linkSettings,new CheckBox{Text="控制通道断开后自动重连",Enabled=false,AutoCheck=false,Cursor=Cursors.Hand,ForeColor=Ink},22,55,510,34);
             retryStatus=Txt(linkSettings,"正在读取设备设置…",22,94,804,44,14,false,Muted);
             retry.Click+=(s,e)=>{
@@ -73,7 +94,7 @@ namespace Norain {
                 }catch(Exception ex){Note(ex.Message,true);}
             },true);
             retryNow.Enabled=false;
-            versionSettings=Box(pages[3],0,448,850,121,"");
+            versionSettings=Box(pages[3],0,630,850,121,"");
             Txt(versionSettings,"版本与兼容性",22,14,540,32,18,true);
             checkRelease=Btn(versionSettings,"检查更新",644,12,184,()=>CheckForRelease(true));
             checkRelease.Enabled=false;

@@ -20,6 +20,7 @@ import (
 )
 
 type hello struct {
+	Observed  string `json:",omitempty"`
 	Peers     []netip.Addr
 	STUN      []string
 	TURN      grant
@@ -34,18 +35,20 @@ type message struct {
 }
 
 type link struct {
-	remote     netip.Addr
-	peer       netip.Addr
-	ws         *websocket.Conn
-	out        chan message
-	stop       chan struct{}
-	hello      hello
-	health     map[string]*health
-	source     string
-	agreed     agreement
-	nextHints  time.Time
-	nextAccept time.Time
-	advertised *endpointHint
+	remote      netip.Addr
+	peer        netip.Addr
+	ws          *websocket.Conn
+	out         chan message
+	stop        chan struct{}
+	hello       hello
+	health      map[string]*health
+	source      string
+	agreed      agreement
+	nextHints   time.Time
+	nextAccept  time.Time
+	advertised  *endpointHint
+	cacheSaved  bool
+	observation *endpointHint
 }
 
 func (l *link) send(m message) {
@@ -204,6 +207,15 @@ func (n *Node) communicate(peer netip.Addr, c *websocket.Conn, source string, re
 			old.ws.SetDeadline(time.Now())
 			close(old.stop)
 		}
+		if l.source == "discovered" {
+			p := n.control[peer]
+			for _, c := range p.cache {
+				if c.Target == p.lastTarget {
+					l.source = "cached"
+					break
+				}
+			}
+		}
 		n.links[peer] = l
 		n.control[peer].connected(time.Now())
 		delete(n.diagnostics, peer)
@@ -269,6 +281,9 @@ func (n *Node) announce() {
 		h := &hello{Peers: peers, STUN: n.opt.STUN, TURN: n.grants[ip], Offer: n.offer}
 		if l.agreed.endpoints() && !now.Before(l.nextHints) {
 			h.Endpoints = n.endpointSnapshot(l.peer, now)
+			if l.remote.IsValid() && l.ws != nil && !l.ws.IsClientConn() {
+				h.Observed = l.remote.String()
+			}
 			l.nextHints = now.Add(5 * time.Second)
 		}
 		l.send(message{Hello: h})
@@ -313,6 +328,12 @@ func (n *Node) handle(l *link, msg message) {
 			}
 		}
 		now := time.Now()
+		if l.agreed.state == "negotiated" {
+			n.remember(l, now)
+		}
+		if l.agreed.endpoints() && h.Observed != "" && l.ws != nil && l.ws.IsClientConn() {
+			n.observePublic(l, h.Observed, now)
+		}
 		if l.agreed.endpoints() && len(h.Endpoints) != 0 {
 			n.acceptHints(l, h, now)
 		}

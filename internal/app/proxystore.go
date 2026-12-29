@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/json/jsontext"
@@ -19,6 +20,7 @@ import (
 // proxyPreference is the policy saved by 3.0.x. Unknown properties survive
 // edits, including nested objects and numeric values too large for float64.
 type proxyPreference struct {
+	probes           *selector
 	Enabled          bool
 	Mode             string
 	Peer             string
@@ -68,7 +70,7 @@ func readPreference(dir string) (proxyPreference, map[string]json.RawMessage, er
 	}
 	// Older readers matched field names case-insensitively. Never choose
 	// between conflicting values or treat null as an implicit default.
-	for _, key := range []string{"Enabled", "Mode", "Peer", "Interface", "Family", "Rules", "Capture", "PauseSystemProxy", "RuleBindings"} {
+	for _, key := range []string{"OnAvailable", "Enabled", "Mode", "Peer", "Interface", "Family", "Rules", "Capture", "PauseSystemProxy", "RuleBindings"} {
 		for name, value := range fields {
 			if !strings.EqualFold(name, key) {
 				continue
@@ -84,6 +86,9 @@ func readPreference(dir string) (proxyPreference, map[string]json.RawMessage, er
 				fields[key] = value
 			}
 		}
+	}
+	if v, ok := fields["OnAvailable"]; ok && string(v) != "true" && string(v) != "false" {
+		return proxyPreference{}, nil, invalid
 	}
 	if fields["Enabled"] == nil {
 		return proxyPreference{}, nil, invalid
@@ -123,6 +128,12 @@ func (a *Runtime) writePreference(fields map[string]json.RawMessage) error {
 }
 
 func (a *Runtime) savePreference(q Request) error {
+	return a.persistPreference(q, false)
+}
+
+// An upgrade handoff carries a running TUN policy. Its exact legacy
+// representation is also used to recognize an interrupted migration.
+func (a *Runtime) persistPreference(q Request, legacyHandoff bool) error {
 	if a.dir == "" {
 		return nil
 	}
@@ -134,12 +145,20 @@ func (a *Runtime) savePreference(q Request) error {
 	if err != nil {
 		return err
 	}
+	// New installations opt in explicitly. Do not silently migrate an
+	// existing TUN-only policy to conditional startup.
+	if fields == nil && !legacyHandoff {
+		fields = map[string]json.RawMessage{"OnAvailable": json.RawMessage("false")}
+	}
 	b, err := json.Marshal(p)
 	if err != nil {
 		return err
 	}
 	if err := json.Unmarshal(b, &fields); err != nil {
 		return err
+	}
+	if string(fields["OnAvailable"]) == "false" {
+		fields["Enabled"] = json.RawMessage("false")
 	}
 	return a.writePreference(fields)
 }
@@ -152,7 +171,7 @@ func (a *Runtime) saveRules(rules string) error {
 	if err != nil {
 		return err
 	}
-	if !p.Enabled || p.Mode != "enhanced" {
+	if p.Mode != "enhanced" {
 		return errors.New("本地代理设置已变更，请重新启用增强自动分流")
 	}
 	fields["Rules"], err = json.Marshal(rules)
@@ -162,51 +181,116 @@ func (a *Runtime) saveRules(rules string) error {
 	return a.writePreference(fields)
 }
 
+// DisableSavedProxy requires the caller to hold the offline profile lock.
+func DisableSavedProxy(dir string) error { return (&Runtime{dir: dir}).clearPreference() }
+
 func (a *Runtime) clearPreference() error {
 	p, fields, err := readPreference(a.dir)
 	if err != nil || !p.Enabled {
 		return err
 	}
 	fields["Enabled"] = json.RawMessage("false")
+	if _, ok := fields["OnAvailable"]; ok {
+		fields["OnAvailable"] = json.RawMessage("false")
+	}
 	return a.writePreference(fields)
 }
 
 // A manual stop or use always supersedes startup recovery, even if the
 // user's new preference cannot be persisted. Recovery itself never writes.
+func (a *Runtime) cancelStartup() {
+	a.preferenceOverridden = true
+	a.proxyPending = false
+	a.requestTunnel = false
+	a.startupStatus = ""
+}
+
+// Probe outside the change lock so Stop stays available during slow discovery.
+// Only a previously selected fixed exit may satisfy a fixed policy.
+func (a *Runtime) startupProbe(ctx context.Context, p *proxyPreference) (proxy.Exit, bool) {
+	if p.Peer != "" && p.Peer != "auto" && p.Peer != fastest {
+		x, ok := a.lookup(p.Peer)
+		if !ok {
+			return proxy.Exit{}, false
+		}
+		return x, a.probe(ctx, x).Reachable > 0
+	}
+	s := newSelector()
+	p.probes = s
+	s.refresh(ctx, a)
+	list := s.rank(a.available())
+	if len(list) == 0 {
+		return proxy.Exit{}, false
+	}
+	return list[0].x, true
+}
+
 func (a *Runtime) restorePreference() {
-	if a.node.Tunnel.Net != nil {
+	a.change.Lock()
+	defer a.change.Unlock()
+	if a.preferenceOverridden || a.engine != nil || a.ctx.Err() != nil {
 		return
 	}
-	deadline := time.Now().Add(time.Minute)
-	for time.Now().Before(deadline) {
-		a.change.Lock()
-		if a.preferenceOverridden || a.engine != nil || a.ctx.Err() != nil {
-			a.change.Unlock()
-			return
-		}
-		p, _, err := readPreference(a.dir)
-		if err != nil || !p.Enabled {
-			if err != nil {
+	p, fields, err := readPreference(a.dir)
+	if err != nil {
+		a.preferenceError = err.Error()
+		return
+	}
+	if !p.Enabled {
+		return
+	}
+	if string(fields["OnAvailable"]) != "true" {
+		// Keep the legacy TUN-only fail-closed policy until an explicit choice.
+		if a.node.Tunnel.Net == nil && fields["OnAvailable"] == nil {
+			if err := a.use(p.request(), &p); err != nil {
 				a.preferenceError = err.Error()
 			}
-			a.change.Unlock()
+		}
+		return
+	}
+	a.proxyPending = true
+	defer func() { a.proxyPending = false }()
+	a.startupStatus = "正在等待已授权出口通过连通性检查，尚未接管网络"
+	ctx, cancel := context.WithTimeout(a.ctx, 90*time.Second)
+	defer cancel()
+	for {
+		a.change.Unlock()
+		probe, stop := context.WithTimeout(ctx, 15*time.Second)
+		x, ok := a.startupProbe(probe, &p)
+		stop()
+		if !ok {
+			select {
+			case <-ctx.Done():
+			case <-time.After(3 * time.Second):
+			}
+		}
+		a.change.Lock()
+		if a.preferenceOverridden || a.engine != nil || a.ctx.Err() != nil {
 			return
 		}
-		err = a.use(p.request(), &p)
-		if err != nil {
+		if ctx.Err() != nil {
+			a.startupStatus = "未检测到可用出口，未启动代理。请检查授权或手动启用。"
+			return
+		}
+		if !ok {
+			continue
+		}
+		current, ready := a.lookup(x.ID)
+		if !ready || current != x {
+			continue
+		}
+		if a.node.Tunnel.Net != nil {
+			a.requestTunnel = true
+			a.startupStatus = "出口可用，启用系统网卡后可启动代理"
+			return
+		}
+		a.startupStatus = ""
+		if err := a.use(p.request(), &p); err != nil {
 			a.preferenceError = err.Error()
 		} else {
 			a.preferenceError = ""
 		}
-		a.change.Unlock()
-		if err == nil {
-			return
-		}
-		select {
-		case <-a.ctx.Done():
-			return
-		case <-time.After(time.Second):
-		}
+		return
 	}
 }
 

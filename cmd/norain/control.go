@@ -34,6 +34,7 @@ type endpoint struct {
 	PID              int    `json:",omitempty"`
 	DesktopAPI       int    `json:",omitempty"`
 	CoreVersion      string `json:",omitempty"`
+	DesktopHost      bool   `json:",omitempty"`
 	DesktopReconnect bool   `json:",omitempty"`
 	PhysicalSockets  bool   `json:",omitempty"`
 }
@@ -43,6 +44,7 @@ type admin struct {
 	lock   *os.File
 	srv    *http.Server
 	active atomic.Pointer[app.Runtime]
+	silent atomic.Bool
 	stop   chan struct{}
 	once   sync.Once
 }
@@ -122,7 +124,7 @@ func (d profile) openControl(desktop bool) (*admin, error) {
 		if err != nil {
 			return err
 		}
-		a.endpoint = endpoint{Addr: l.Addr().String(), Token: rand.Text() + rand.Text(), PID: os.Getpid(), DesktopReconnect: true, DesktopAPI: desktopAPI, CoreVersion: version, PhysicalSockets: true}
+		a.endpoint = endpoint{Addr: l.Addr().String(), Token: rand.Text() + rand.Text(), PID: os.Getpid(), DesktopHost: desktop, DesktopReconnect: true, DesktopAPI: desktopAPI, CoreVersion: version, PhysicalSockets: true}
 		return identity.Write(d.path("control.key"), a.endpoint)
 	})
 	if e != nil {
@@ -208,6 +210,21 @@ func (d profile) desktop(args []string, attach bool) error {
 	}
 	return exec.Command(filepath.Join(filepath.Dir(exe), "Norain-Desktop.exe"), append([]string{"-dir", dir}, args...)...).Start()
 }
+
+// A normal launch may resume only an explicitly detached desktop core.
+// A CLI-owned core stays independent, even with the same directory name.
+func (d profile) silentOwner(parent context.Context) int {
+	ep, e := d.readEndpoint()
+	if e != nil || !ep.DesktopHost || ep.CoreVersion != version || ep.PID <= 0 {
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
+	defer cancel()
+	if _, _, e = d.verifiedAction(ctx, ep, ep.PID, "desktop-resume"); e != nil {
+		return 0
+	}
+	return ep.PID
+}
 func (a *admin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -228,6 +245,17 @@ func (a *admin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var out app.Reply
 	var err error
 	switch q.Action {
+	case "desktop-detach":
+		if !a.DesktopHost {
+			err = errors.New("不能接管独立节点")
+			break
+		}
+		a.silent.Store(true)
+		out.Message = "silent"
+	case "desktop-resume":
+		if !a.DesktopHost || !a.silent.Load() {
+			err = errors.New("该节点不处于静默运行状态")
+		}
 	case "shutdown":
 		out.Message = "正在正常停止节点"
 		defer func() { _ = http.NewResponseController(w).Flush(); a.once.Do(func() { close(a.stop) }) }()
@@ -305,7 +333,7 @@ func (d profile) invoke(ctx context.Context, args []string) error {
 	action := args[1]
 	kind := args[0]
 	if (kind == "file" && !slices.Contains([]string{"send", "list", "show", "accept", "reject", "pause", "resume", "cancel"}, action)) ||
-		(kind == "proxy" && !slices.Contains([]string{"provide", "withdraw", "use", "rules", "stop", "list", "measure", "issue", "revoke", "export"}, action)) {
+		(kind == "proxy" && !slices.Contains([]string{"startup-proxy", "startup-provider", "resume-provider", "provide", "withdraw", "use", "rules", "stop", "list", "measure", "issue", "revoke", "export"}, action)) {
 		return errors.New(usage)
 	}
 	q := app.Request{Action: action}

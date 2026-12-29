@@ -89,7 +89,7 @@ namespace Norain {
             if(disposed)throw new ObjectDisposedException("Norain");
             var folder=alias=="default"?NetworkRoot:Path.Combine(NetworkRoot,"networks",alias);
             var tokens=new[]{"-dir",folder};
-            if(live.online)tokens=tokens.Concat(new[]{"-attach"}).ToArray();
+            if(live.online&&(await RunEmbeddedCLI(new[]{"-dir",folder,"desktop-resume"})).Trim()=="0")tokens=tokens.Concat(new[]{"-attach"}).ToArray();
 #if UITEST
             else tokens=tokens.Concat(new[]{"-loopback","-family","4"}).ToArray();
 #endif

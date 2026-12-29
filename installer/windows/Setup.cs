@@ -83,9 +83,9 @@ sealed partial class Setup : Form {
         AutoScaleMode=AutoScaleMode.Dpi;AutoScaleDimensions=new SizeF(96,96);
         Font=new Font("Microsoft YaHei UI",10);Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         StartPosition=FormStartPosition.CenterScreen;FormBorderStyle=FormBorderStyle.FixedSingle;MaximizeBox=false;
-        Text="安装 Norain 3.2.0";BackColor=Color.White;ForeColor=Dark;ClientSize=new Size(596,564);AutoScroll=true;
+        Text="安装 Norain 3.3.0";BackColor=Color.White;ForeColor=Dark;ClientSize=new Size(596,564);AutoScroll=true;
         var top=Put(this,new Panel{BackColor=Dark},0,0,596,102);
-        TextAt(top,"Norain  3.2.0",30,11,400,48,22,Color.White,true);
+        TextAt(top,"Norain  3.3.0",30,11,400,48,22,Color.White,true);
         TextAt(top,"Windows x64     /     仅为当前用户安装",32,58,526,28,10,Color.FromArgb(161,232,209));
         Put(this,settings,32,118,532,280);
         string dir=ReadSetting(Install,"Directory");
@@ -324,6 +324,7 @@ sealed partial class Setup : Form {
         using(var env=Registry.CurrentUser.CreateSubKey("Environment")){
             var current=(string)env.GetValue("Path","",RegistryValueOptions.DoNotExpandEnvironmentNames);
             if(current.Split(';').Any(x=>string.Equals(Environment.ExpandEnvironmentVariables(x.Trim().Trim('"')).TrimEnd('\\'),dir,StringComparison.OrdinalIgnoreCase)))return;
+            SetValue(Install,"AddedPath",dir,undo);
             SetValue("Environment","Path",current.TrimEnd(';')+(current.TrimEnd(';').Length>0?";":"")+dir,undo,RegistryValueKind.ExpandString);
         }
         IntPtr result;SendMessageTimeout(new IntPtr(0xffff),0x1a,IntPtr.Zero,"Environment",2,1000,out result);
@@ -354,6 +355,17 @@ sealed partial class Setup : Form {
                     throw new IOException("安装期间检测到配置变更，请重新打开安装器后核对。");
                 SetValue(Install,"Directory",dir,undo);
                 SetValue(Install,"Profile",config,undo);
+                const string uninstall=@"Software\Microsoft\Windows\CurrentVersion\Uninstall\Norain3";
+                string gui=Path.Combine(dir,DesktopExe);
+                string uninstallCommand="\""+gui+"\" -uninstall";
+                var existing=ReadSetting(uninstall,"UninstallString");
+                if(existing!=""&&!String.Equals(existing,uninstallCommand,StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("该卸载入口已由其他安装使用。");
+                SetValue(uninstall,"DisplayName","Norain 3",undo);
+                SetValue(uninstall,"Publisher","Umpluviel",undo);
+                SetValue(uninstall,"DisplayVersion","3.3.0",undo);
+                SetValue(uninstall,"DisplayIcon",gui,undo);
+                SetValue(uninstall,"UninstallString",uninstallCommand,undo);
                 update(85,"设置登录启动");
                 if(login||managed)SetValue(Run,"Norain3",login?cmd:null,undo);
                 update(89,"配置快捷方式");

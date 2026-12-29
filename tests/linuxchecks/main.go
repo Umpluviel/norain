@@ -44,18 +44,20 @@ func (i *image) record(name string, mode, major, minor int, data []byte) {
 func main() {
 	tools := flag.String("tools", "", "QEMU directory containing qemu/ and boot/vmlinuz-virt")
 	out := flag.String("out", "", "optional output directory for a new timestamped log")
+	setupPath := flag.String("setup", "", "optional Linux installer to test in the disposable guest")
+	pkg := flag.String("package", "", "matching platform ZIP to exercise file repair")
 	flag.Parse()
-	if *tools == "" || flag.NArg() != 0 {
+	if *tools == "" || flag.NArg() != 0 || (*pkg != "" && *setupPath == "") {
 		flag.Usage()
 		os.Exit(2)
 	}
-	if err := check(*tools, *out); err != nil {
+	if err := check(*tools, *out, *setupPath, *pkg); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func check(tools, out string) (err error) {
+func check(tools, out, setupPath, pkg string) (err error) {
 	var w io.Writer = os.Stdout
 	if out != "" {
 		if err := os.MkdirAll(out, 0700); err != nil {
@@ -71,7 +73,7 @@ func check(tools, out string) (err error) {
 	}
 	started := time.Now()
 	fmt.Fprintf(w, "START %s %s target=linux/amd64 cgo=0 offline=true cpu=2 memoryMiB=768\n", started.UTC().Format(time.RFC3339), runtime.Version())
-	err = run(w, tools)
+	err = run(w, tools, setupPath, pkg)
 	if err != nil {
 		fmt.Fprintf(w, "FAIL %s elapsed=%s %v\n", time.Now().UTC().Format(time.RFC3339), time.Since(started), err)
 	} else {
@@ -123,7 +125,7 @@ func build(w io.Writer, work string) ([]string, error) {
 	return tests, nil
 }
 
-func run(w io.Writer, tools string) error {
+func run(w io.Writer, tools, setupPath, pkg string) error {
 	tools, err := filepath.Abs(tools)
 	if err != nil {
 		return err
@@ -165,6 +167,22 @@ func run(w io.Writer, tools string) error {
 		}
 		fmt.Fprintf(w, "SHA256 %x %s\n", sha256.Sum256(data), name)
 		img.record(name, 0100755, 0, 0, data)
+	}
+	if setupPath != "" {
+		data, err := os.ReadFile(setupPath)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(w, "SHA256 %x setup\n", sha256.Sum256(data))
+		img.record("setup", 0100755, 0, 0, data)
+	}
+	if pkg != "" {
+		data, e := os.ReadFile(pkg)
+		if e != nil {
+			return e
+		}
+		fmt.Fprintf(w, "SHA256 %x package.zip\n", sha256.Sum256(data))
+		img.record("package.zip", 0100444, 0, 0, data)
 	}
 	img.record("TRAILER!!!", 0, 0, 0, nil)
 	ramdisk := filepath.Join(work, "initrd.cpio")

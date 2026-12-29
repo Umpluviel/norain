@@ -76,7 +76,7 @@ namespace Norain {
             pauseSystem=Add(use,new CheckBox{Text="暂停 Windows 手动代理，停止时恢复",Font=Face(13),ForeColor=Ink},22,424,408,27);
             enable=Btn(use,"启用 TUN 代理",22,454,174,()=>Act(new{Action="use",Peer=ExitID,Interface=iface.Text,Mode=Mode,Rules=rules,PauseSystemProxy=pauseSystem.Checked}),true);
             stop=Btn(use,"停止代理",206,454,110,()=>Act(new{Action="stop"}));
-            tune=Btn(use,"启用网卡",326,454,106,RestartTun);
+            tune=Btn(use,"启用网卡",326,454,106,ToggleTunnel);
             stats=Txt(use,"",22,498,412,58,12,false,Muted);
             Action change=()=>{
                 if(mode.SelectedIndex<0)return;
@@ -183,14 +183,15 @@ namespace Norain {
             }
             mode.Enabled=iface.Enabled=exit.Enabled=!active;enable.Enabled=joined&&s.System&&!active&&ExitID!="";
             bool preferenceError=joined&&!string.IsNullOrEmpty(s.ProxyPreferenceError);
-            tune.Enabled=!host.Attach&&(!joined||!s.System);stop.Enabled=active||preferenceError||(joined&&s.SystemProxyPaused);offer.Enabled=joined;
+            tune.Text=joined&&s.System?"停用网卡":"启用网卡";
+            tune.Enabled=!host.Attach&&joined&&!busy;stop.Enabled=active||preferenceError||(joined&&(s.SystemProxyPaused||s.ProxyPending||s.RequestTunnel));offer.Enabled=joined;
             pauseSystem.Enabled=!active;
             if(active)pauseSystem.Checked=s.SystemProxyPaused;
             if(active&&!exit.DroppedDown){
                 var chosen=Array.FindIndex(xs,x=>s.AutomaticExit?x.ID=="@fastest":x.Device==s.SelectedExit);
                 if(chosen>=0&&exit.SelectedIndex!=chosen)exit.SelectedIndex=chosen;
             }
-            withdraw.Enabled=joined&&s.Port>0;export.Enabled=joined&&ExitID!=""&&ExitID!="@fastest";
+            withdraw.Enabled=joined&&(s.Port>0||s.RegisteredProvider);export.Enabled=joined&&ExitID!=""&&ExitID!="@fastest";
             tickets.Enabled=joined&&s.Public.Host!="";settings.Enabled=joined;
             tunInfo.Text=!joined?"请先创建或加入网络。可离线预览自动分流。":s.System?"虚拟网卡 "+s.TunName+" 已启用，停止代理后组网保持在线。":"当前为用户态。点击“启用网卡”可启动 "+savedTun+" 虚拟网卡。";
             stats.Text=active?s.ProxyStats:"代理未启用";
@@ -201,7 +202,7 @@ namespace Norain {
             stats.ForeColor=preferenceError?Red:Muted;
             if(preferenceError)stats.Text=(active?"代理仍在运行":"代理未启用")+"    ·    代理设置异常\n"+s.ProxyPreferenceError+
                 (active&&!string.IsNullOrEmpty(s.BypassError)?"\n"+stats.Text:"");
-            reg.Text=joined&&s.Port>0?"已注册  ·  "+s.Port:"尚未注册";
+            reg.Text=joined&&s.Port>0?"已注册  ·  "+s.Port:joined&&s.RegisteredProvider?"已暂停":"尚未注册";
             if(!joined){configKey=null;allowed.Items.Clear();return;}
             Sync(iface,s.Interfaces);Sync(outside,new[]{"系统默认出口"}.Concat(s.Interfaces).ToArray(),s.ExitInterface);
             if(active&&iface.Items.Contains(s.PhysicalInterface))iface.SelectedItem=s.PhysicalInterface;

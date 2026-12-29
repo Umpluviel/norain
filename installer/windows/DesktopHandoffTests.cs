@@ -40,7 +40,7 @@ static class DesktopHandoffTests {
                 if(!original.HasExited||before.Pid==after.Pid||!before.Matches(after)||!after.Tray||
                     File.ReadAllText(Path.Combine(dir,".test-restore-mode"))!="tray")
                     throw new Exception("Desktop handoff changed launch mode");
-                if(File.ReadAllText(Path.Combine(config,"desktop-reconnect"))!="off")
+                if(File.ReadAllText(Path.Combine(config,"desktop-reconnect"))!="on")
                     throw new Exception("Reconnect preference changed");
             }
             Console.WriteLine("PASS isolated desktop process chain, original flags, login and tray restoration");

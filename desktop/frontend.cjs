@@ -58,7 +58,7 @@ function readEndpoint(){
   catch(e){if(e.code==='ENOENT')return;throw e}
   const m=/^127\.0\.0\.1:([1-9]\d{0,4})$/.exec(value.Addr)
   if(!m||+m[1]>65535||!/^[a-zA-Z0-9]{32,128}$/.test(value.Token))throw Error('本机控制地址无效')
-  return {port:+m[1],token:value.Token,pid:value.PID,api:value.DesktopAPI??0,
+  return {port:+m[1],token:value.Token,pid:value.PID,desktopHost:value.DesktopHost===true,api:value.DesktopAPI??0,
     version:typeof value.CoreVersion==='string'?value.CoreVersion:'',desktopReconnect:value.DesktopReconnect===true}
 }
 // A window is bound to one core. An attached client must not send its old
@@ -69,6 +69,10 @@ function currentSession(){
 }
 async function connect(){
   const previous=readEndpoint()
+  if(kind==='resume'){
+    if(!previous?.desktopHost||previous.pid!==Number(options[0]))throw Error('静默节点已更换，请重新打开')
+    return previous
+  }
   if(kind==='attach'){
     if(!previous)throw Error('当前目录没有运行中的节点')
     return previous
@@ -128,17 +132,22 @@ async function main(){
       if(closing)break
       try{
         if(exited||!currentSession()){
-          if(kind==='attach')cleanShutdown=true
+          if(kind!=='start')cleanShutdown=true
           throw Error('原控制会话已结束')
         }
         const q=JSON.parse(line)
         const answer=await dispatch(q)
+        if(q.Action==='desktop-detach'&&answer.Message==='silent'&&!answer.Error&&core){
+          // The child has acknowledged that closing stdin must not stop it.
+          core.stderr.destroy()
+          core.unref()
+        }
         process.stdout.write(JSON.stringify(answer)+'\n')
       }catch(e){
         // Shutdown withdraws control.key shortly before process exit.
         // Let the owned child report its exit code before identifying a crash.
         if(kind==='start'&&!exited)await delay(140)
-        if(kind==='attach'){
+        if(kind!=='start'){
           try{if(!currentSession())cleanShutdown=true}catch{}
         }
         process.stdout.write(JSON.stringify({Error:errText.trim()||e.message,Ended:exited||cleanShutdown,CleanShutdown:cleanShutdown})+'\n')

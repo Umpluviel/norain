@@ -43,7 +43,7 @@ func TestDesktopReconnectFirstLaunch(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	path := d.path("desktop-reconnect")
-	for _, want := range []string{"off", "on", "off", "invalid"} {
+	for _, want := range []string{"on", "off", "on", "invalid"} {
 		if _, err := os.Stat(path); err == nil {
 			if err := os.WriteFile(path, []byte(want), 0600); err != nil {
 				t.Fatal(err)

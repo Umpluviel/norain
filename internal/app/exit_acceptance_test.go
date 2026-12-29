@@ -167,6 +167,34 @@ func TestIsolatedExitPolicy(t *testing.T) {
 			t.Fatal("mesh control lost during proxy outage")
 		}
 	}
+	t.Run("conditional startup", func(t *testing.T) {
+		// Only the backup is reachable now. A fixed primary cannot silently
+		// start via the backup. The HTTP fixtures never leave this guest.
+		down[2].Store(false)
+		original := targets
+		targets = []string{"http://198.51.100.9:8080/probe"}
+		defer func() { targets = original }()
+		for id, rec := range rt.exits {
+			rec.at = time.Now()
+			rt.exits[id] = rec
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		if _, ok := rt.startupProbe(ctx, &proxyPreference{Peer: keys[1].Device.ID()}); ok {
+			t.Fatal("unavailable fixed exit accepted")
+		}
+		rt.ctx, rt.dir = ctx, t.TempDir()
+		if err := rt.savePreference(Request{Mode: "global", Interface: "fixture", Peer: "auto"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rt.Do(ctx, Request{Action: "startup-proxy", Name: "on"}); err != nil {
+			t.Fatal(err)
+		}
+		rt.restorePreference()
+		if !rt.requestTunnel || rt.proxyPending || rt.engine != nil || rt.routes != nil || rt.dnsRestore != nil {
+			t.Fatal("expected a permission request without system capture", rt.startupStatus)
+		}
+	})
 	// An authorization replaced while offline cannot inherit earlier health.
 	for id, rec := range rt.exits {
 		rec.exit.Grant.Password = "reissued"

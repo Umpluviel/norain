@@ -67,7 +67,7 @@ func (n *Node) selfEndpoint(now time.Time) *endpointHint {
 // Never forward a third-party hint or report a disconnected peer as a seed.
 func (n *Node) endpointSnapshot(to netip.Addr, now time.Time) json.RawMessage {
 	var hints []*endpointHint
-	if self := n.selfEndpoint(now); self != nil {
+	if self := n.endpointFor(to, now); self != nil {
 		hints = append(hints, self)
 	}
 	for peer, l := range n.links {
@@ -153,7 +153,7 @@ func (n *Node) confirmedHint(ip netip.Addr, now time.Time) bool {
 func (n *Node) controlTarget(m identity.Member, now time.Time, automatic, manual bool) (target string, changed bool) {
 	p := n.control[m.IP]
 	if !automatic && !manual || p.dialing || !n.confirmedHint(m.IP, now) {
-		return m.Address, false
+		return p.cachedTarget(m.Address, now), false
 	}
 	// Keep the roster address as first choice. If it failed, try the fresh
 	// endpoint next. Alternate on repeated failures so expiry is not required
@@ -163,4 +163,34 @@ func (n *Node) controlTarget(m identity.Member, now time.Time, automatic, manual
 	}
 	changed, p.newHint = p.newHint, false
 	return p.hint.Address.String(), changed
+}
+
+// Return the signed observation only to the authenticated observer. The
+// recipient checks the socket and others still require matching direct ICE.
+func (n *Node) observePublic(l *link, raw string, now time.Time) {
+	listen, err := netip.ParseAddrPort(n.opt.Listen)
+	if err != nil || n.opt.PublicIP != "" {
+		return
+	}
+	ip, err := netip.ParseAddr(raw)
+	if err != nil || ip.Is4() != listen.Addr().Is4() || ip.IsPrivate() || ip.IsLoopback() {
+		return
+	}
+	a := netip.AddrPortFrom(ip, listen.Port())
+	if !n.validHintAddress(a) || a.String() == n.me.Address || a == listen {
+		return
+	}
+	if old := l.observation; old != nil && old.Address == a && old.Issued > now.Unix()-10 {
+		return
+	}
+	h := &endpointHint{From: n.me.IP, Address: a, Issued: now.Unix()}
+	h.Signature = ed25519.Sign(n.keys.Signer(), h.body(n.roster))
+	l.observation = h
+	l.nextHints = time.Time{}
+}
+func (n *Node) endpointFor(to netip.Addr, now time.Time) *endpointHint {
+	if l := n.links[to]; l != nil && l.observation.fresh(now) {
+		return l.observation
+	}
+	return n.selfEndpoint(now)
 }
