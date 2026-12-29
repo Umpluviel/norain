@@ -8,7 +8,7 @@ using System.Windows.Forms;
 
 namespace Norain {
     internal static class Program {
-        internal const string Version="3.0.2-dev.2";
+        internal const string Version="3.2.0";
         // During handoff the installer waits for an actual healthy core.
         // A modal startup error in the tray would prevent automatic rollback.
         internal static readonly string Restore=Environment.GetEnvironmentVariable("NORAIN_UPGRADE_RESTORE");
@@ -227,6 +227,8 @@ namespace Norain {
                     await RefreshState();if(closing)return;timer.Start();
 #if UITEST
                     await CapturePages();
+#else
+                    EnableReleaseChecks();
 #endif
                 }catch(Exception ex){if(!closing){if(!host.CleanShutdown)Program.StartupFailure(ex.Message);Quit();}}
             };

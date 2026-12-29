@@ -167,7 +167,7 @@ func main() {
 		panic("invalid guest accelerator or mount mode")
 	}
 	if *original && *candidate == "" && *hash == "" {
-		*candidate = "build/upgrade-3.0.2-dev.2/build/Norain3-Setup-linux-amd64"
+		*candidate = "build/Norain3-Setup-linux-amd64"
 		*hash = "5caaa069e6602c008d0c634a0b08ea144ada8d3df24d3b16f7f454cb261e57ae"
 	}
 	if flag.NArg() != 0 || !*probe && (*candidate == "" || len(*hash) != 64) {

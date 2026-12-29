@@ -168,6 +168,11 @@ func run(ctx context.Context, args []string) error {
 		fmt.Println(usage)
 		return nil
 	}
+	// The official release depends only on the program version. Even a
+	// missing or broken profile must not make the version check fail.
+	if len(args) >= 2 && args[0] == "upgrade" && args[1] == "latest" {
+		return profile("").upgrade(args[1:], os.Stdout)
+	}
 	explicit := false
 	f.Visit(func(opt *flag.Flag) {
 		if opt.Name == "dir" {

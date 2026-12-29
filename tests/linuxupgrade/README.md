@@ -19,9 +19,9 @@ if ($LASTEXITCODE) { throw '提取 modloop 失败' }
 & "$tools/7zip/7z.exe" e "-o$work" "$work/boot/modloop-virt" 'modules\7.3.9-0-virt\kernel\net\netfilter\nf_tables.ko'
 if ($LASTEXITCODE) { throw '提取防火墙模块失败' }
 
-$candidate = 'build/upgrade-3.0.2-dev.2/build'
+$candidate = 'build'
 $setup = 'Norain3-Setup-linux-amd64'
-$zip = 'Norain3-3.0.2-dev.2-linux-amd64.zip'
+$zip = 'Norain3-3.2.0-linux-amd64.zip'
 $manifest = Get-Content -LiteralPath "$candidate/SHA256SUMS.txt"
 foreach ($file in $setup, $zip) {
     $hash = (Get-FileHash -LiteralPath "$candidate/$file").Hash
@@ -55,7 +55,7 @@ $v300 = Read-Host '3.0.0 原始 Linux 安装器路径'
 $v301 = Read-Host '3.0.1 原始 Linux 安装器路径'
 $iproute = Read-Host '已核验的 iproute2 及依赖包目录'
 $common = @('-tools','old/.norain/linux-test','-accel','tcg',
-    '-candidate',"$candidate/Norain3-3.0.2-dev.2-linux-amd64.zip",
+    '-candidate',"$candidate/Norain3-3.2.0-linux-amd64.zip",
     '-setup',"$candidate/Norain3-Setup-linux-amd64")
 go run ./tests/tunguard @common -v300 $v300 -v301 $v301
 if ($LASTEXITCODE) { throw 'TUN 交接未通过' }

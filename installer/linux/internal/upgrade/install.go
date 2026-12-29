@@ -80,7 +80,7 @@ func extract(payload []byte, temp string, report func(int, string)) ([]string, e
 
 func (o Options) Install(payload []byte, report func(int, string)) error {
 	started := time.Now()
-	o.audit = &resultRecord{At: started.UTC(), Target: "3.0.2-dev.2", From: "unknown", Rollback: "none", Verification: "failed"}
+	o.audit = &resultRecord{At: started.UTC(), Target: "3.2.0", From: "unknown", Rollback: "none", Verification: "failed"}
 	err := o.transaction(payload, func(n int, s string) { o.audit.Stage = n; report(n, s) }, o.operations())
 	o.audit.Duration = time.Since(started).Milliseconds()
 	if (o.Existing || err == nil) && trustedStage(o.Dir) == nil {

@@ -52,9 +52,11 @@ namespace Norain {
 
         // Use the embedded, hash-verified core, including when this UI is attached
         // to a pre-catalog node. Only the CLI owns alias validation and write.lock.
-        async Task<string> Catalog(params string[] args){
+        Task<string> Catalog(params string[] args){
+            return RunEmbeddedCLI(new[]{"-dir",NetworkRoot,"networks"}.Concat(args));
+        }
+        async Task<string> RunEmbeddedCLI(System.Collections.Generic.IEnumerable<string> tokens){
             if(disposed||networkCLI==null)throw new InvalidOperationException("请等待本机控制器就绪。");
-            var tokens=new[]{"-dir",NetworkRoot,"networks"}.Concat(args);
             var info=new ProcessStartInfo(networkCLI,string.Join(" ",tokens.Select(Arg))){
                 UseShellExecute=false,CreateNoWindow=true,WindowStyle=ProcessWindowStyle.Hidden,
                 RedirectStandardOutput=true,StandardOutputEncoding=Encoding.UTF8,
@@ -65,11 +67,11 @@ namespace Norain {
                 var error=cli.StandardError.ReadToEndAsync();
                 if(!await Task.Run(()=>cli.WaitForExit(15000))){
                     if(!cli.HasExited)cli.Kill();
-                    throw new IOException("读取网络目录超时，请检查本机配置。");
+                    throw new IOException("本机命令执行超时。");
                 }
                 var text=await output;
                 var detail=(await error).Trim();
-                if(cli.ExitCode!=0)throw new IOException(detail==""?"无法操作网络目录。":detail);
+                if(cli.ExitCode!=0)throw new IOException(detail==""?"本机命令未完成。":detail);
                 return text;
             }
         }

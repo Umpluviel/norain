@@ -58,6 +58,8 @@ func (d profile) upgrade(args []string, out io.Writer) error {
 		return errors.New(upgradeHelp)
 	}
 	switch args[0] {
+	case "latest":
+		return latestCommand(args[1:], out)
 	case "cleanup":
 		f := flag.NewFlagSet("upgrade cleanup", flag.ContinueOnError)
 		var p policyMigration

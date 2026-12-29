@@ -73,7 +73,10 @@ namespace Norain {
                 }catch(Exception ex){Note(ex.Message,true);}
             },true);
             retryNow.Enabled=false;
-            versionSettings=Box(pages[3],0,448,850,121,"版本与兼容性");
+            versionSettings=Box(pages[3],0,448,850,121,"");
+            Txt(versionSettings,"版本与兼容性",22,14,540,32,18,true);
+            checkRelease=Btn(versionSettings,"检查更新",644,12,184,()=>CheckForRelease(true));
+            checkRelease.Enabled=false;
             coreStatus=Txt(versionSettings,"正在核对核心版本…",22,50,804,62,13,false,Muted);
         }
     }

@@ -1,10 +1,12 @@
-# Norain 3.0.2-dev.2
+# Norain 3.2.0
 
-[下载 3.0.1 正式版](https://github.com/Umpluviel/norain/releases/tag/3.0.1) · [使用与验收](docs/使用与验收.md) · [3.0.1 校验文件](https://github.com/Umpluviel/norain/releases/download/3.0.1/SHA256SUMS.txt) · [开发版兼容与升级说明](docs/Norain3-版本兼容与无损升级.md)
+[下载 3.2.0 正式版](https://github.com/Umpluviel/norain/releases/tag/3.2.0) · [SHA-256 校验文件](https://github.com/Umpluviel/norain/releases/download/3.2.0/SHA256SUMS.txt) · [使用与验收](docs/使用与验收.md) · [兼容与升级说明](docs/Norain3-版本兼容与无损升级.md)
 
-[下载 3.0.2-dev.2 预发布版](https://github.com/Umpluviel/norain/releases/tag/3.0.2-dev.2) · [预发布版校验文件](https://github.com/Umpluviel/norain/releases/download/3.0.2-dev.2/SHA256SUMS.txt)
+[Windows x64 安装包](https://github.com/Umpluviel/norain/releases/download/3.2.0/Norain3-Setup.exe) · [Linux amd64 安装包](https://github.com/Umpluviel/norain/releases/download/3.2.0/Norain3-Setup-linux-amd64)
 
-当前源码为 3.0.2-dev.2 临时测试版，包含多网络管理、混版协商、临时地址重发现和安装器交接。使用候选程序执行 `norain3 -dir "<原配置目录>" upgrade check -live -json` 可预检运行中主网络的配置。停机后可用 `upgrade check -offline -json` 复查。安装器只交接可核实归属的单个原实例，交接期间核心会短暂重启。请先正常退出子网络及额外管理窗口。失败时保留恢复目录和最新签名成员表，不要用整份旧配置覆盖现有目录。Windows 的整机断电恢复和完整系统级复测尚未完成。
+从 3.2.0 开始，Windows 主窗口会在后台查询 GitHub 最新正式版。只有正式版高于本地版本时才提示更新。跨主版本（如 3.x → 4.x）会提示强制更新，同一主版本内可以选择暂不更新。GitHub 不可用时不弹窗。也可以在「设置 → 版本与兼容性」点击「检查更新」，或在 Windows、Linux 运行 `norain3 upgrade latest`。
+
+本版包含多网络管理、混版协商、临时地址重发现和安装器交接。使用新版程序执行 `norain3 -dir "<原配置目录>" upgrade check -live -json` 可预检运行中主网络的配置。停机后可用 `upgrade check -offline -json` 复查。安装器只交接可核实归属的单个原实例，交接期间核心会短暂重启。请先正常退出子网络及额外管理窗口。失败时保留恢复目录和最新签名成员表，不要用整份旧配置覆盖现有目录。Windows 安装包未做 Authenticode 签名，整机断电恢复和完整系统级复测尚未完成。
 
 运行 `norain3 version` 查看版本。首次从旧架构的开发版迁移时，请保留旧配置备份并使用独立目录，按本版流程创建或加入网络。无需同时运行两套系统代理。
 

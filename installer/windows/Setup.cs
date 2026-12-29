@@ -83,9 +83,9 @@ sealed partial class Setup : Form {
         AutoScaleMode=AutoScaleMode.Dpi;AutoScaleDimensions=new SizeF(96,96);
         Font=new Font("Microsoft YaHei UI",10);Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         StartPosition=FormStartPosition.CenterScreen;FormBorderStyle=FormBorderStyle.FixedSingle;MaximizeBox=false;
-        Text="安装 Norain 3.0.2-dev.2";BackColor=Color.White;ForeColor=Dark;ClientSize=new Size(596,564);AutoScroll=true;
+        Text="安装 Norain 3.2.0";BackColor=Color.White;ForeColor=Dark;ClientSize=new Size(596,564);AutoScroll=true;
         var top=Put(this,new Panel{BackColor=Dark},0,0,596,102);
-        TextAt(top,"Norain  3.0.2-dev.2",30,11,400,48,22,Color.White,true);
+        TextAt(top,"Norain  3.2.0",30,11,400,48,22,Color.White,true);
         TextAt(top,"Windows x64     /     仅为当前用户安装",32,58,526,28,10,Color.FromArgb(161,232,209));
         Put(this,settings,32,118,532,280);
         string dir=ReadSetting(Install,"Directory");

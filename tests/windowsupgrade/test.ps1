@@ -5,7 +5,7 @@ param(
     [Parameter(Mandatory)][string]$V301,
     [ValidateSet('3.0.0','3.0.1')][string[]]$From=@('3.0.0','3.0.1'),
     [Parameter(Mandatory,ParameterSetName='Upgrade')][string]$Candidate,
-    [Parameter(ParameterSetName='Upgrade')][string]$Version='3.0.2-dev.2',
+    [Parameter(ParameterSetName='Upgrade')][string]$Version='3.2.0',
     [Parameter(Mandatory,ParameterSetName='Baseline')][switch]$BaselineOnly
 )
 $ErrorActionPreference = 'Stop'

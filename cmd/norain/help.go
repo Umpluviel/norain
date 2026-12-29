@@ -1,6 +1,6 @@
 package main
 
-const version = "3.0.2-dev.2"
+const version = "3.2.0"
 const desktopAPI = 1
 const profileFormat = 1
 const intro = `Norain ` + version + `  |  私有组网 · 网络代理 · 文件互传
@@ -9,6 +9,7 @@ const intro = `Norain ` + version + `  |  私有组网 · 网络代理 · 文件
 帮助  norain3 -help   ·   norain3 help proxy   ·   norain3 file send -help
 
   version           显示程序版本
+  upgrade latest    查询 GitHub 最新正式版，无需启动节点
   upgrade check     只读检查升级前的设备身份、成员表和本地设置
   upgrade health    检查运行核心的身份、虚拟 IP、成员和代理状态
   desktop [-tun]    Windows 桌面，关闭窗口后留在托盘，再次启动可恢复
@@ -31,6 +32,10 @@ const intro = `Norain ` + version + `  |  私有组网 · 网络代理 · 文件
 Windows 也可直接双击 Norain-Desktop.exe。Linux 使用命令行。`
 
 const upgradeHelp = `升级检查  ·  norain3 -dir <原配置目录> upgrade <子命令>
+
+  norain3 upgrade latest [-json]   仅查询官方最新正式版，无需配置目录
+  更新到更高主版本时提示强制更新，同主版本有新版时普通提醒。
+  查询失败时保持静默，-json 返回 unavailable。此命令不下载或安装。
 
   check [-offline|-live] [-json] [-allow-empty]  只读预检
   -offline       额外确认核心锁与写入锁空闲，手动升级前请使用

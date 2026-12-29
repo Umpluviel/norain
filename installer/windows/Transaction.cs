@@ -123,7 +123,7 @@ sealed partial class Setup {
                 if(!File.Exists(Path.Combine(Dir,"norain.profile")))return false;
                 var now=DateTime.UtcNow;
                 var entry=new {
-                    installer="3.0.2-dev.2",finished_utc=now.ToString("o"),
+                    installer="3.2.0",finished_utc=now.ToString("o"),
                     elapsed_ms=Math.Max(0,(now.Ticks-BeganUtc)/TimeSpan.TicksPerMillisecond),
                     running_before=Node!=null,desktop=Node!=null&&Node.Desktop,
                     peers_before=Before==null?0:Before.peers_online,
