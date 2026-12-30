@@ -8,7 +8,7 @@ namespace Norain {
     sealed partial class Shell {
         ComboBox exit,iface,mode,outside;
         TextBox target,nodeName,port;
-        Label prediction,stats,tunInfo,reg;
+        Label prediction,stats,tunInfo,reg,tlsSummary;
         CheckedListBox allowed;
         CheckBox pauseSystem,wholeNetwork;
         string savedTun="norain3";
@@ -48,7 +48,9 @@ namespace Norain {
         string ExitID {get{var m=exit.SelectedItem as ExitNode;return m==null?"":m.ID;}}
         void ProxyPage(){
             var p=pages[1];var use=Box(p,0,0,456,567,"使用出口");
-            use.Controls[0].Width=210;
+            use.Controls[0].Width=134;
+            appProxyButton=Btn(use,"按应用代理",166,13,119,ManageAppProxy,false,34);
+            appProxyButton.Enabled=false;
             Btn(use,"虚拟网卡名称",297,13,135,EditTunName,false,34);
             var savedPath=Path.Combine(host.Folder,"tun-name.txt");
             if(File.Exists(savedPath))savedTun=File.ReadAllText(savedPath).Trim();
@@ -72,7 +74,7 @@ namespace Norain {
             target.TextChanged+=(s,e)=>prediction.Text="";
             target.KeyDown+=(s,e)=>{if(e.KeyCode==Keys.Enter){e.SuppressKeyPress=true;Preview();}};
             var configure=Btn(use,"编辑规则",22,386,120,EditRules);
-            export=Btn(use,"导出单节点配置",154,386,166,Export);
+            export=Btn(use,"导出网内配置",154,386,166,Export);
             pauseSystem=Add(use,new CheckBox{Text="暂停 Windows 手动代理，停止时恢复",Font=Face(13),ForeColor=Ink},22,424,408,27);
             enable=Btn(use,"启用 TUN 代理",22,454,174,()=>Act(new{Action="use",Peer=ExitID,Interface=iface.Text,Mode=Mode,Rules=rules,PauseSystemProxy=pauseSystem.Checked}),true);
             stop=Btn(use,"停止代理",206,454,110,()=>Act(new{Action="stop"}));
@@ -94,8 +96,9 @@ namespace Norain {
             wholeNetwork=Add(give,new CheckBox{Text="授权整个网络（含今后入网成员）",Font=Face(14),ForeColor=Ink},22,207,334,30);
             allowed=Add(give,new CheckedListBox{CheckOnClick=true,IntegralHeight=false,Font=Face(15),ForeColor=Ink,BorderStyle=BorderStyle.FixedSingle},22,241,332,113);
             wholeNetwork.CheckedChanged+=(s,e)=>allowed.Enabled=!wholeNetwork.Checked;
-            settings=Btn(give,"公网 TLS 设置",22,369,158,PublicSettings);
+            settings=Btn(give,"公网 TLS 与证书",22,369,158,PublicSettings);
             tickets=Btn(give,"订阅与授权",193,369,161,Tickets);
+            tlsSummary=Txt(give,"",22,408,332,39,13,false,Muted);
             offer=Btn(give,"保存并提供出口",22,454,175,Provide,true);
             withdraw=Btn(give,"注销出口",207,454,147,()=>{if(Ask("确认关闭出口并撤回授权？"))Act(new{Action="withdraw"});});
             Txt(give,"可同时使用和提供出口。成员流量经本机物理网卡转发，公网入口默认关闭。",22,501,333,49,13,false,Muted);
@@ -126,22 +129,19 @@ namespace Norain {
             }
         }
         void Export(){
-            using(var d=new SaveFileDialog{FileName="norain-node.yaml",Filter="YAML 配置|*.yaml",RestoreDirectory=true}){
-                if(d.ShowDialog(this)!=DialogResult.OK)return;
-                var dest=d.FileName;
-                Act(new{Action="export",Peer=ExitID},r=>{File.WriteAllText(dest,r.Message);Note("已导出到 "+dest+"，请妥善保管凭据。");});
-            }
+            ExportProfile(null);
         }
         void Provide(){
             int n;if(!int.TryParse(port.Text,out n)||n<=0||n>65535){Note("端口应为 1 到 65535",true);return;}
             Act(new{Action="provide",Name=nodeName.Text.Trim(),Port=n,Interface=outside.SelectedIndex>0?outside.Text:"",
                     Allow=wholeNetwork.Checked?new[]{"*"}:allowed.CheckedItems.Cast<string>().ToArray(),Public=publish});
         }
-        void PublicSettings(){
-            using(var d=Dialog("公网 TLS 设置",575,433)){
+        void ManualPublicSettings(){
+            using(var d=Dialog("手动配置公网 TLS",575,433)){
                 var on=Add(d,new CheckBox{Text="允许独立公网订阅与 TLS 代理",Checked=publish.Host!=""},22,18,525,35);
                 string[] names={"公网域名","监听 IP","HTTPS 端口","代理端口","证书链","私钥文件"};
                 string[] values={publish.Host,publish.Bind,publish.HTTPS==0?"8443":publish.HTTPS.ToString(),publish.Port==0?"9443":publish.Port.ToString(),publish.Cert,publish.Key};
+                if(publish.Cert=="norain:acme.key")values[4]=values[5]="";
                 var input=new TextBox[6];
                 for(int i=0;i<6;i++){
                     int y=68+i*46;int j=i;Txt(d,names[i],22,y,110);input[i]=Input(d,139,y,i>=4?314:410);input[i].Text=values[i];
@@ -154,27 +154,22 @@ namespace Norain {
                         if(!int.TryParse(input[2].Text,out a)||!int.TryParse(input[3].Text,out b)||Math.Min(a,b)<1||Math.Max(a,b)>65535||a==b||input.Any(v=>v.Text.Trim()=="")){
                             MessageBox.Show(d,"请填写全部信息并使用两个不同的有效端口。");return;
                         }
-                        publish=new PublicConfig{Host=input[0].Text.Trim(),Bind=input[1].Text.Trim(),HTTPS=a,Port=b,Cert=input[4].Text,Key=input[5].Text};
-                    }else publish=new PublicConfig();
+                        var next=new PublicConfig{Host=input[0].Text.Trim(),Bind=input[1].Text.Trim(),HTTPS=a,Port=b,Cert=input[4].Text.Trim(),Key=input[5].Text.Trim()};
+                        if(!ConfirmPublicChange(d,next))return;
+                        publish=next;
+                    }else{
+                        if(!ConfirmPublicChange(d,new PublicConfig()))return;
+                        publish=new PublicConfig();
+                    }
+                    Note("已更新表单。请点击“保存并提供出口”使修改生效。");
                     d.Close();
                 },true);
                 d.ShowDialog(this);
             }
         }
-        void Tickets(){
-            using(var d=Dialog("管理外部订阅",480,249)){
-                Txt(d,"新授权名称",21,17,400);var name=Input(d,21,49,271);
-                Btn(d,"生成专属链接",304,46,150,()=>{
-                    var label=name.Text.Trim();if(label=="")return;d.Close();
-                    Act(new{Action="issue",Label=label},r=>ShowText("请仅分享给指定用户",r.Message));
-                },true);
-                Txt(d,"现有授权",21,112,400);var list=Pick(d,21,146,271);Sync(list,state.Labels);
-                Btn(d,"撤销",304,142,150,()=>{var label=list.Text;if(label!=""&&Ask("撤销 "+label+" 的订阅？")){d.Close();Act(new{Action="revoke",Label=label});}});
-                d.ShowDialog(this);
-            }
-        }
         void UpdateProxy(){
             var s=state;bool joined=s!=null,active=joined&&s.Mode!="";
+            appProxyButton.Enabled=joined;
             var xs=joined&&s.Exits.Length>0?new[]{new ExitNode{ID="@fastest",Caption="自动择优   ·   测速与故障切换"}}.Concat(s.Exits).ToArray():new ExitNode[0];
             string newKey=string.Join("|",xs.Select(x=>x.ID+x.ToString()));
             if(exitKey!=newKey&&!exit.DroppedDown){
@@ -193,6 +188,7 @@ namespace Norain {
             }
             withdraw.Enabled=joined&&(s.Port>0||s.RegisteredProvider);export.Enabled=joined&&ExitID!=""&&ExitID!="@fastest";
             tickets.Enabled=joined&&s.Public.Host!="";settings.Enabled=joined;
+            UpdateTLSStatus(s);
             tunInfo.Text=!joined?"请先创建或加入网络。可离线预览自动分流。":s.System?"虚拟网卡 "+s.TunName+" 已启用，停止代理后组网保持在线。":"当前为用户态。点击“启用网卡”可启动 "+savedTun+" 虚拟网卡。";
             stats.Text=active?s.ProxyStats:"代理未启用";
             if(active){
@@ -207,7 +203,7 @@ namespace Norain {
             Sync(iface,s.Interfaces);Sync(outside,new[]{"系统默认出口"}.Concat(s.Interfaces).ToArray(),s.ExitInterface);
             if(active&&iface.Items.Contains(s.PhysicalInterface))iface.SelectedItem=s.PhysicalInterface;
             if(active){int index=Array.IndexOf(modes,s.Mode);if(index>=0)mode.SelectedIndex=index;rules=s.Rules;}
-            string key=s.Version+"|"+s.Port+"|"+s.WholeNetwork+"|"+s.ExitName+"|"+s.ExitInterface+"|"+string.Join(",",s.Allow)+"|"+s.Public.Host+"|"+s.Public.Port;
+            string key=s.Version+"|"+s.Port+"|"+s.WholeNetwork+"|"+s.ExitName+"|"+s.ExitInterface+"|"+string.Join(",",s.Allow)+"|"+s.Public.Host+"|"+s.Public.Port+"|"+s.Public.HTTPS+"|"+s.Public.Bind+"|"+s.Public.Cert+"|"+s.Public.Key;
             if(configKey!=key){
                 configKey=key;nodeName.Text=s.ExitName==""?s.Device:s.ExitName;port.Text=s.Port==0?"1080":s.Port.ToString();
                 wholeNetwork.Checked=s.WholeNetwork;

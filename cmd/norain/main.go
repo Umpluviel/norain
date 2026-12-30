@@ -20,7 +20,9 @@ import (
 
 	"norain.local/norain/internal/app"
 	"norain.local/norain/internal/identity"
+	"norain.local/norain/internal/instancelock"
 	"norain.local/norain/internal/network"
+	"norain.local/norain/internal/networks"
 	"norain.local/norain/internal/resourceguard"
 )
 
@@ -52,94 +54,81 @@ func (d profile) read() (identity.Roster, error) {
 	r, e := identity.Read[identity.Roster](d.path("network.nri"))
 	if e != nil {
 		if os.IsNotExist(e) {
-			if _, err := os.Lstat(d.path(membershipFile)); !os.IsNotExist(err) {
+			if m, err := d.mark(); err != nil || m.Version != 0 {
 				return r, errors.New("已有成员版本记录但缺少 network.nri，请恢复最新签名成员表")
 			}
 		}
-		return r, e
-	}
-	if e = r.Verify(r.Owner()); e != nil {
 		return r, e
 	}
 	return r, d.checkMembership(r)
 }
 
 // Serialize membership writes across CLI processes and a running node.
-func (d profile) locked(f func() error) error {
-	if e := os.MkdirAll(string(d), 0700); e != nil {
+func (d profile) locked(f func() error) (result error) {
+	// Do not recreate a selected child after another process archives it.
+	if _, child := d.parentProfile(); !child {
+		if e := os.MkdirAll(string(d), 0700); e != nil {
+			return e
+		}
+	}
+	if e := d.checkParentLock(); e != nil {
 		return e
 	}
-	lock := d.path("write.lock")
-	h, e := os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	h, e := instancelock.AcquireWriter(string(d))
 	if e != nil {
 		return e
 	}
-	defer os.Remove(lock)
-	defer h.Close()
+	defer func() {
+		if closeErr := h.Close(); closeErr != nil {
+			result = errors.Join(result, closeErr)
+		}
+	}()
+	if e = d.checkParentLock(); e != nil {
+		return e
+	}
 	return f()
 }
 
 func (d profile) save(r identity.Roster) error {
 	old, e := d.read()
 	if e == nil {
-		if e = r.Verify(old.Owner()); e != nil {
-			return e
-		}
 		if r.Version <= old.Version {
 			return errors.New("拒绝相同或更早的成员表")
+		}
+		if e = r.VerifySuccessor(old); e != nil {
+			return e
 		}
 	} else if !os.IsNotExist(e) {
 		return e
 	} else if e = r.Verify(r.Owner()); e != nil {
 		return e
 	}
-	if e = identity.Write(d.path("network.nri"), r); e != nil {
-		return e
-	}
-	return d.rememberMembership(r)
+	return d.commitMembership(old, r)
 }
 
 func show(r identity.Roster) {
-	fmt.Printf("owner=%s  version=%d\n", r.Owner(), r.Version)
+	if r.Shared() {
+		fmt.Printf("network=%s  version=%d  mode=shared  全员共管\n", r.Owner(), r.Version)
+	} else {
+		fmt.Printf("owner=%s  version=%d\n", r.Owner(), r.Version)
+	}
 	for _, m := range r.Members {
 		fmt.Printf("%-14s %-16s %s\n", m.IP, m.Name, m.Address)
 	}
 }
 
-func (d profile) RemoveSelf(peer identity.Member) (next identity.Roster, err error) {
-	err = d.locked(func() error {
-		k, e := d.keys()
-		if e != nil {
-			return e
-		}
-		r, e := d.read()
-		if e != nil {
-			return e
-		}
-		current, ok := r.Find(peer.ID())
-		if !ok || current.Joined != peer.Joined {
-			return errors.New("成员资格已变更")
-		}
-		next, e = r.Remove(k, current.Name)
-		if e != nil {
-			return e
-		}
-		return d.save(next)
-	})
-	return
+func (d profile) RemoveSelf(peer identity.Member) (identity.Roster, error) {
+	return d.removeLeavingMember(peer, nil)
 }
 
 func (d profile) RecordLeave(next identity.Roster) error {
-	return d.locked(func() error {
-		k, e := d.keys()
-		if e != nil {
-			return e
+	for attempt := 0; ; attempt++ {
+		err := d.locked(func() error { return d.recordLeave(next) })
+		if !errors.Is(err, os.ErrExist) || attempt >= 5 {
+			return err
 		}
-		if _, ok := next.Find(k.Device.ID()); ok {
-			return errors.New("成员资格仍有效")
-		}
-		return d.save(next)
-	})
+		time.Sleep((10 << attempt) * time.Millisecond)
+	}
 }
 
 func run(ctx context.Context, args []string) error {
@@ -195,6 +184,9 @@ func run(ctx context.Context, args []string) error {
 	}
 	if strings.TrimSpace(string(d)) == "" {
 		return errors.New("配置目录不能为空")
+	}
+	if networks.IsArchived(string(d)) {
+		return errors.New("归档网络不可直接操作，请先执行 networks restore 恢复")
 	}
 	if *networkName == "" {
 		return errors.New("网络名称不能为空")
@@ -252,12 +244,21 @@ func run(ctx context.Context, args []string) error {
 		if args[1] == "leave" && len(args) == 2 {
 			return d.invoke(ctx, args)
 		}
+		if args[1] == "authority" {
+			return d.authority(args[2:], os.Stdout)
+		}
+		if (args[1] == "id" || args[1] == "list") && len(args) != 2 {
+			return errors.New(networkHelp)
+		}
 		if args[1] == "id" {
 			k, e := d.keys()
 			if e != nil {
 				return e
 			}
 			fmt.Printf("device=%s  id=%s\n", k.Device.Name, k.Device.ID())
+			if warning := k.Device.ExpiryWarning(); warning != "" {
+				fmt.Fprintln(os.Stderr, warning)
+			}
 			return nil
 		}
 		if args[1] == "list" {
@@ -268,7 +269,7 @@ func run(ctx context.Context, args []string) error {
 			show(r)
 			return nil
 		}
-		return d.locked(func() error { return d.manage(args[1], args[2:]) })
+		return d.registration(args[1], func() error { return d.manage(args[1], args[2:]) })
 	case "desktop":
 		return d.desktop(args[1:], false)
 	case "up":
@@ -295,8 +296,46 @@ func run(ctx context.Context, args []string) error {
 	}
 }
 
+// Preserve the entire damaged profile for recovery, even the list of
+// files. The definitive identity check still runs under the writer lock.
+func (d profile) registration(op string, fn func() error) error {
+	if op == "create" || op == "create-shared" || op == "request" {
+		if _, err := os.Lstat(d.path("device.key")); os.IsNotExist(err) {
+			if err = d.canInitialize(); err != nil {
+				return err
+			}
+		}
+	}
+	return d.locked(fn)
+}
+
+func (d profile) checkRequestTarget(k identity.Keys) error {
+	name := k.Device.Name + ".request"
+	if !filepath.IsLocal(name) {
+		return errors.New("无效的申请文件名")
+	}
+	input := authorityChange{file: d.path(name)}
+	if _, err := os.Lstat(input.file); os.IsNotExist(err) {
+		return nil
+	}
+	var existing identity.Request
+	if input.readInput(&existing) != nil || existing.Validate() != nil || !bytes.Equal(existing.Signature, k.Request().Signature) {
+		return errors.New("同名申请文件已存在，请先核实并移走该文件")
+	}
+	return nil
+}
+
 func (d profile) manage(op string, args []string) error {
 	f := flag.NewFlagSet(op, flag.ContinueOnError)
+	var shared bool
+	var preview bool
+	var digest string
+	if op == "create" {
+		f.BoolVar(&shared, "shared", false, "全员共管，任一成员可邀请、移除他人和解散网络")
+	} else if op == "join" {
+		f.BoolVar(&preview, "preview", false, "核对邀请与管理模式，不加入")
+		f.StringVar(&digest, "sha256", "", "预览时核对的邀请文件摘要")
+	}
 	name := f.String("name", "", "device name")
 	address := f.String("addr", "", "advertised physical IP:port")
 	file := f.String("file", "", "input request or invitation")
@@ -322,6 +361,11 @@ func (d profile) manage(op string, args []string) error {
 		if e != nil {
 			return e
 		}
+		if op == "request" {
+			if e = d.checkRequestTarget(k); e != nil {
+				return e
+			}
+		}
 		if e = identity.Write(d.path("device.key"), k); e != nil {
 			return e
 		}
@@ -331,9 +375,18 @@ func (d profile) manage(op string, args []string) error {
 		}
 	}
 	fmt.Printf("device=%s  id=%s\n", k.Device.Name, k.Device.ID())
+	if warning := k.Device.ExpiryWarning(); warning != "" && k.Device.CheckCurrent() == nil {
+		fmt.Fprintln(os.Stderr, warning)
+	}
 	var r identity.Roster
 	switch op {
 	case "request":
+		if e = k.Device.CheckCurrent(); e != nil {
+			return e
+		}
+		if e = d.checkRequestTarget(k); e != nil {
+			return e
+		}
 		dest := d.path(k.Device.Name + ".request")
 		if e = identity.Write(dest, k.Request()); e != nil {
 			return e
@@ -344,18 +397,23 @@ func (d profile) manage(op string, args []string) error {
 		if _, e = os.Stat(d.path("network.nri")); !os.IsNotExist(e) {
 			return errors.New("已有网络或无法检查成员表")
 		}
-		r, e = identity.Create(k)
+		if shared {
+			r, e = identity.CreateShared(k)
+		} else {
+			r, e = identity.Create(k)
+		}
 	case "join":
-		r, e = identity.Read[identity.Roster](*file)
+		r, digest, e = d.checkInvitation(k, *file, *id, digest)
 		if e != nil {
 			return e
 		}
-		if e = r.Verify(*id); e != nil {
-			return e
-		}
-		me, ok := r.Find(k.Device.ID())
-		if !ok || !bytes.Equal(me.WireKey, k.Device.WireKey) {
-			return errors.New("此邀请未授权本机")
+		if preview {
+			mode := "单一建网者，可委派管理权限"
+			if r.Shared() {
+				mode = "全员共管，任一成员均可邀请、移除他人或解散整个网络"
+			}
+			fmt.Printf("邀请预览  %s  v%d\n指纹 %s\nsha256=%s\n", mode, r.Version, r.Owner(), digest)
+			return nil
 		}
 	case "invite", "remove":
 		r, e = d.read()
@@ -363,8 +421,9 @@ func (d profile) manage(op string, args []string) error {
 			return e
 		}
 		if op == "invite" {
-			q, err := identity.Read[identity.Request](*file)
-			if err != nil {
+			var q identity.Request
+			input := authorityChange{file: *file}
+			if err := input.readInput(&q); err != nil {
 				return err
 			}
 			if q.Device.ID() != *id {
@@ -517,7 +576,7 @@ func (d profile) up(ctx context.Context, args []string, desktop bool) error {
 		case <-ctx.Done():
 		}
 	}()
-	o.Update = func(next identity.Roster) error { return d.locked(func() error { return d.save(next) }) }
+	o.Update = d.syncRoster
 	for {
 		r, e := d.read()
 		if desktop && os.IsNotExist(e) {
@@ -535,10 +594,13 @@ func (d profile) up(ctx context.Context, args []string, desktop bool) error {
 		if e != nil {
 			return e
 		}
-		if e = d.pinMembership(r); e != nil {
-			return e
-		}
 		if _, ok := r.Find(k.Device.ID()); !ok {
+			if !d.verifiedDeparture(k.Device.ID(), r) {
+				return errors.New("本机不在成员表中，无法确认退网记录")
+			}
+			if e = d.pinMembership(r); e != nil {
+				return e
+			}
 			if !desktop {
 				fmt.Println("本机已退出网络")
 				return nil
@@ -549,6 +611,9 @@ func (d profile) up(ctx context.Context, args []string, desktop bool) error {
 			case <-time.After(time.Second):
 				continue
 			}
+		}
+		if e = d.pinMembership(r); e != nil {
+			return e
 		}
 		if ip.IsValid() {
 			m, ok := r.ByIP(ip)
@@ -592,49 +657,93 @@ func (d profile) serve(ctx context.Context, k identity.Keys, r identity.Roster, 
 			ret = closeErr
 		}
 	}()
-	fmt.Printf("Norain 3.0  %s  %s  tun=%t\n", k.Device.Name, n.Tunnel.IP, o.System)
+	fmt.Printf("Norain %s  %s  %s  tun=%t\n", version, k.Device.Name, n.Tunnel.IP, o.System)
+	if warning := k.Device.ExpiryWarning(); warning != "" {
+		fmt.Fprintln(os.Stderr, warning)
+	}
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
 	defer os.Remove(d.path("status.json"))
+	// The issuer of a shared or delegated invitation may be a different
+	// member from the listener. Notice atomic roster replacements quickly
+	// so that the listener can authorize the new peer on its first dial.
+	// Only sample metadata here. The normal one-second read is a fallback
+	// for filesystems with coarse timestamps or a missed replacement.
+	var changes <-chan time.Time
+	var observed os.FileInfo
+	if r.Authority != nil {
+		watcher := time.NewTicker(100 * time.Millisecond)
+		defer watcher.Stop()
+		changes = watcher.C
+	}
 	var lastWarning time.Time
 	for {
+		var now time.Time
 		select {
 		case <-ctx.Done():
 			return nil
 		case e := <-n.Errors():
 			return e
-		case now := <-t.C:
-			next, e := identity.Read[identity.Roster](d.path("network.nri"))
-			if e != nil {
+		case <-changes:
+			info, err := os.Lstat(d.path("network.nri"))
+			if err != nil || observed != nil && observed.Size() == info.Size() && observed.ModTime().Equal(info.ModTime()) {
+				continue
+			}
+			if _, err := os.Lstat(d.path("write.lock")); !os.IsNotExist(err) {
+				continue
+			}
+			observed = info
+		case now = <-t.C:
+		}
+		next, e := identity.Read[identity.Roster](d.path("network.nri"))
+		if e != nil {
+			return e
+		}
+		if next.Version < r.Version || next.Version == r.Version && !bytes.Equal(next.Signature, r.Signature) {
+			return errors.New("运行期间成员表倒退或同版本内容冲突，已停止节点")
+		}
+		if next.Version > r.Version {
+			if e = next.VerifySuccessor(r); e != nil {
 				return e
 			}
-			if next.Version < r.Version || next.Version == r.Version && !bytes.Equal(next.Signature, r.Signature) {
-				return errors.New("运行期间成员表倒退或同版本内容冲突，已停止节点")
-			}
-			if next.Version > r.Version {
-				if e = next.Verify(r.Owner()); e != nil {
-					return e
-				}
-				return network.ErrUpdated
-			}
-			snap := snapshot{now, n.Tunnel.IP, r.Version, n.Status()}
-			snap.print()
-			if e = identity.Write(d.path("status.json"), snap); e != nil {
-				// status.json is a derived display cache. A read lock should
-				// never tear down a tunnel, proxy lease or live transfer.
-				if now.Sub(lastWarning) >= time.Minute {
-					fmt.Fprintln(os.Stderr, "状态缓存写入失败，将于下次刷新重试", e)
-					lastWarning = now
-				}
-			}
-			for _, s := range snap.Peers {
-				if ip == s.IP && s.Path != "unreachable" {
-					start := time.Now()
-					if e = n.Tunnel.Ping(ip, 900*time.Millisecond); e != nil {
-						fmt.Println("ping", ip, e)
-					} else {
-						fmt.Println("ICMP reply", ip, time.Since(start))
+			// The next node may no longer have a route to these members.
+			// Deliver a signed removal or dissolution on the existing links.
+			if e = n.PublishRoster(next); e != nil {
+				// A peer may already have saved and forwarded this same
+				// revision, cancelling the node before the ticker noticed it.
+				if errors.Is(e, context.Canceled) {
+					select {
+					case stopped := <-n.Errors():
+						return stopped
+					case <-ctx.Done():
+						return nil
+					default:
 					}
+				}
+				fmt.Fprintln(os.Stderr, "成员表已更新，未能全部发送，离线设备需要导入新版名单", e)
+			}
+			return network.ErrUpdated
+		}
+		if now.IsZero() {
+			continue
+		}
+		snap := snapshot{now, n.Tunnel.IP, r.Version, n.Status()}
+		snap.print()
+		if e = identity.Write(d.path("status.json"), snap); e != nil {
+			// status.json is a derived display cache. A read lock should
+			// never tear down a tunnel, proxy lease or live transfer.
+			if now.Sub(lastWarning) >= time.Minute {
+				fmt.Fprintln(os.Stderr, "状态缓存写入失败，将于下次刷新重试", e)
+				lastWarning = now
+			}
+		}
+		for _, s := range snap.Peers {
+			if ip == s.IP && s.Path != "unreachable" {
+				start := time.Now()
+				if e = n.Tunnel.Ping(ip, 900*time.Millisecond); e != nil {
+					fmt.Println("ping", ip, e)
+				} else {
+					fmt.Println("ICMP reply", ip, time.Since(start))
 				}
 			}
 		}

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"norain.local/norain/internal/identity"
+	"norain.local/norain/internal/network/physical"
 )
 
 // A userspace provider can outlive another profile's system proxy. Do not
@@ -44,7 +45,7 @@ func (f *userForwarder) current() (linkID, error) {
 	if err != nil || dev == nil {
 		return linkID{}, err
 	}
-	if dev.Index <= 0 || dev.Name == "" || dev.Flags&net.FlagUp == 0 || dev.Flags&net.FlagLoopback != 0 {
+	if dev.Index <= 0 || dev.Name == "" || physical.IsSharedInterface(dev.Name) || dev.Flags&net.FlagUp == 0 || dev.Flags&net.FlagLoopback != 0 {
 		return linkID{}, errForwardChanged
 	}
 	return linkID{dev.Name, dev.Index, string(dev.HardwareAddr)}, nil
@@ -60,11 +61,11 @@ func forwardingDevice(name string) (*net.Interface, error) {
 	if err != nil {
 		return nil, err
 	}
-	if d.Flags&net.FlagUp == 0 || d.Flags&net.FlagLoopback != 0 || len(addrs) == 0 {
+	if d.Flags&net.FlagUp == 0 || d.Flags&net.FlagLoopback != 0 || len(addrs) == 0 || physical.IsSharedInterface(d.Name) {
 		return nil, errForwardChanged
 	}
 	for _, addr := range addrs {
-		if p, e := netip.ParsePrefix(addr.String()); e == nil && (identity.Subnet.Contains(p.Addr().Unmap()) || p.Addr() == netip.MustParsePrefix(proxyV6).Addr()) {
+		if p, e := netip.ParsePrefix(addr.String()); e == nil && (identity.IsVirtualIP(p.Addr()) || p.Addr() == netip.MustParsePrefix(proxyV6).Addr()) {
 			return nil, errForwardChanged
 		}
 	}
@@ -72,6 +73,9 @@ func forwardingDevice(name string) (*net.Interface, error) {
 }
 
 func (f *userForwarder) path(lease linkID, host string) (string, *net.Resolver, error) {
+	if physical.IsSharedInterface(f.configured) {
+		return "", nil, errForwardChanged
+	}
 	if lease == (linkID{}) {
 		return f.configured, net.DefaultResolver, nil
 	}
@@ -93,7 +97,7 @@ func (f *userForwarder) path(lease linkID, host string) (string, *net.Resolver, 
 		var upstream []netip.Addr
 		for _, addr := range f.dns(dev.index) {
 			ip := addr.Unmap()
-			if ip.IsGlobalUnicast() && !identity.Subnet.Contains(ip) && ip != netip.MustParseAddr("198.18.0.53") && ip != netip.MustParseAddr("fd66:6e6f:7261:696e::53") {
+			if physical.Underlay(ip) && ip != netip.MustParseAddr("198.18.0.53") && ip != netip.MustParseAddr("fd66:6e6f:7261:696e::53") {
 				upstream = append(upstream, ip)
 			}
 		}

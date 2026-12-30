@@ -40,7 +40,7 @@ try {
     }
     if($i -eq 120 -or $window.ExitCode -or $cli.HasExited -or (Test-Path -LiteralPath "$root/control.key") -or
        (Test-Path -LiteralPath "$root/networks/CLI/desktop-reconnect")){throw 'Independent windows or CLI did not remain isolated'}
-    'PASS primary, Chinese alias and existing CLI active concurrently with distinct owners, same IP and separate sessions'
+    'PASS primary, shared Chinese alias and attached CLI with overlapping IPs, independent sessions and no automatic TUN switch'
 } finally {
     [IO.File]::WriteAllText("$root/finish","ok")
     if($cli -and !$cli.HasExited){

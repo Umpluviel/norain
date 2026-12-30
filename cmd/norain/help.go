@@ -1,6 +1,6 @@
 package main
 
-const version = "3.3.0"
+const version = "3.3.1"
 const desktopAPI = 1
 const profileFormat = 1
 const intro = `Norain ` + version + `  |  私有组网 · 网络代理 · 文件互传
@@ -8,12 +8,12 @@ const intro = `Norain ` + version + `  |  私有组网 · 网络代理 · 文件
 用法  norain3 [-dir 配置目录] [-network 网络名称] 命令 [子命令] [选项]
 帮助  norain3 -help   ·   norain3 help proxy   ·   norain3 file send -help
 
-  uninstall [-purge] [-apply]   默认保留配置。-purge 完全卸载，删除本安装主、子网络的身份和授权
+  uninstall [-purge] [-apply]   默认保留配置。-purge 清除本安装所有网络和归档的本机身份、证书和授权
   repair [-package 同版ZIP] [-apply]   检查或修复程序文件。清单缺失时另加 -sha256 ZIP摘要
-  reset [-apply]    恢复当前网络的初始设置并撤销本机出口，保留程序、身份和成员
+  reset [-apply]    恢复偏好，撤销本机出口，清除托管证书和应用代理凭据，保留身份和成员
   recover [-apply]  恢复当前配置的 DNS、路由和手动代理
-  recover -force    立即停止本机全部 Norain 节点，强制恢复全局网络，保留程序
-  除 -force 外，以上命令均默认预览，加 -apply 才执行。
+  recover -force [-apply]   停止全部节点，清空全机手动 DNS 和本地规则，Windows 重置 Winsock
+  以上命令均默认预览，加 -apply 才执行。强制恢复会影响其他程序的 DNS 配置。
   proxy startup-proxy -name on|off     可用时恢复已保存的代理
   proxy startup-provider -name on|off  启动时恢复已注册出口
   proxy resume-provider                恢复已暂停的本机出口
@@ -68,6 +68,14 @@ const networksHelp = `多网络  ·  norain3 [-dir 主配置目录] networks 子
   status [-json]     同 list
   start [-loopback] [-family 4|6]    批量启动已入网子网络的用户态核心
   stop               只停止此前由批量启动管理、仍能核实归属的子网络
+  tun -map default=1 -map 办公=2 [-apply]   启用成功后记住网段编号，范围 1 到 254
+  archive <名称> [-apply]   移除已停机的本机子网络并保留归档，亦可用 remove
+  archived [-json]          查看本机归档
+  restore <名称> [-apply]   恢复归档，已有同名子网络时拒绝覆盖
+  delete <名称> [-apply -device-id 指纹]   永久删除必须核对指纹，空归档填 none，保留用户文件
+
+归档、恢复、删除默认仅预览。归档不会通知其他成员或撤销成员资格。
+删除前请先转移仍有其他成员的网络或将其解散。主网络 default 不能这样移除。
 
   norain3 -network 办公 network request -name Laptop
   norain3 -network 办公 network join -file invite.nri -id <建网者指纹>
@@ -75,22 +83,27 @@ const networksHelp = `多网络  ·  norain3 [-dir 主配置目录] networks 子
   norain3 -network 办公 file list
 
 未指定 -network 时使用 default 原配置。多个用户态网络可并行，即使虚拟 IP 相同。
-整机同时只允许一个系统 TUN。原位升级前请先正常停止同一安装下的子网络。`
+共享网卡将各网络 10.66.0.x 映射为本机 198.19.编号.x，支持 TCP、UDP 和 Ping。
+先以用户态启动各网络，核对编号后在有网卡权限的终端加 -apply，按 Ctrl+C 释放。
+成员可主动连接本机服务。共享网卡不修改系统代理或 DNS，与独占网卡模式互斥。
+原位升级前请先停止共享网卡及同一安装下的子网络。`
 
 const networkHelp = `组网  ·  norain3 network 子命令
 
-  create  -name A -addr 192.168.1.10:40660    创建网络并输出建网者指纹
+  create  -name A [-addr 192.168.1.10:40660] [-shared]  默认由建网者管理
+          -shared 仅在建网时选择全员共管。任何成员可邀请、移除其他人或解散网络。
+          网络指纹固定，创建者无特殊权限。加入前请确认所有设备兼容此模式。
   request -name B [-addr IP:端口]             生成本机身份及 B.request
   invite  -file B.request -id <B的指纹>       建网者签发 network.nri
-  join    -file invite.nri -id <A的指纹>      导入收到的邀请
+  join    -file invite.nri -id <建网者或共管网络指纹> [-preview] [-sha256 摘要]
   list                                        查看成员表版本及虚拟地址
   id                                          查看本机设备名称和完整指纹
-  remove  -name B                             建网者撤销成员资格
-  leave                                       运行中申请退网，建网者须在线
+  remove  -name B                             有权限的成员撤销其他成员资格
+  leave                                       运行中申请退网，须有另一名具备确认权限的在线成员
 
 先在 A 建网、B 申请，再由 A 邀请、B 加入。只交换申请和签名邀请，
 通过独立渠道核对双方完整指纹。设备名用 1 至 32 位英文、数字、- 或 _。
-至少一台成员应能接收入站连接。虚拟网段固定为 10.66.0.0/24。`
+至少一台成员应能接收入站连接。虚拟网段固定为 10.66.0.0/24。` + "\n\n" + authorityHelp
 
 const upHelp = `运行  ·  norain3 up [选项]、norain3 start [选项] 或 norain3 desktop [选项]
 
@@ -131,6 +144,13 @@ const proxyHelp = `代理  ·  norain3 proxy 子命令
   withdraw                      注销本机提供的出口
   export  -exit A -out node.yaml 导出本机网内配置，文件含凭据
   issue   -label phone           签发本机公网 TLS 订阅
+  reissue -label phone           重签并作废原订阅
+  export  -label phone -out public.yaml    导出与指定公网订阅一致的配置
+  tls issue -bind 本机IP [-host 域名或IP] [-public-ip 公网IP] [-email 邮箱]
+      [-directory ACME目录URL] [-challenge http-01|tls-alpn-01|dns-01]
+      [-dns-hook 绝对路径] [-port 1443] [-https 8443] -agree-tos
+  tls status [-json]             查询证书和续签状态
+  tls renew                      申请续签
   revoke  -label phone           撤销下载和新建连接权限
 
   auto      自动分流，国内域名与 IP 直连，其他走出口，支持优先规则
@@ -147,7 +167,7 @@ const proxyHelp = `代理  ·  norain3 proxy 子命令
       norain3 proxy provide -name Home -allow B -iface eth0
       norain3 proxy use -exit A -iface WLAN -mode auto
       norain3 proxy use -exit A -iface WLAN -mode enhanced -rules rules.txt
-      norain3 proxy stop`
+      norain3 proxy stop` + "\n\n" + appProxyHelp + "\n\n" + exitAccessHelp
 
 const fileHelp = `文件  ·  norain3 file 子命令
 
@@ -164,7 +184,7 @@ const fileHelp = `文件  ·  norain3 file 子命令
       norain3 file accept <任务ID> "./收到的文件"
 双方都需在线完成传输，无需开启代理。保存位置需支持硬链接。`
 
-const usage = intro + "\n\n" + networkHelp + "\n\n" + upHelp + "\n\n" + proxyHelp + "\n\n" + fileHelp
+const usage = intro + "\n\n" + networkHelp + "\n\n" + networksHelp + "\n\n" + upHelp + "\n\n" + proxyHelp + "\n\n" + fileHelp
 
 func helpFor(topic string) string {
 	switch topic {

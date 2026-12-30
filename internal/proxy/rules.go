@@ -77,6 +77,9 @@ func (p Policy) Decide(ip netip.Addr, host string) string {
 	return action
 }
 func (p Policy) Decision(ip netip.Addr, host string) (string, string) {
+	if identity.SharedSubnet.Contains(ip.Unmap()) {
+		return Reject, "共享网卡地址不经系统代理转发"
+	}
 	if identity.Subnet.Contains(ip.Unmap()) {
 		return Direct, "虚拟网络"
 	}

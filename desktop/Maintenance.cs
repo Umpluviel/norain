@@ -25,12 +25,12 @@ namespace Norain {
                 };
                 if(uninstall){
                     row("uninstall","保留配置卸载","移除程序，保留设备身份、网络、授权和传输记录。",true);
-                    row("uninstall -purge","完全卸载","删除本安装的所有网络身份、授权和设置。收发的文件保留。",true);
+                    row("uninstall -purge","完全卸载","删除所有网络及归档的身份、授权和设置，保留收发文件。",true);
                 }else{
                     row("repair","修复程序文件","使用同版本的 Windows ZIP 补回丢失或损坏的程序文件。",!attached&&allowInstall);
                     row("uninstall","卸载 Norain…",allowInstall?"下一步选择保留配置或完全卸载。":"请从已安装版本的主网络进入修复或卸载。",!attached&&allowInstall);
                     row("reset","恢复初始设置","重置当前网络偏好并撤销出口授权，保留程序、身份和成员。",!attached);
-                    row("recover -force","强制恢复网络","断网时停止本机所有 Norain 节点，恢复全局网络，保留程序。",true);
+                    row("recover -force","强制恢复网络","清除全机手动 DNS、本地 DNS 规则和缓存，重置 Winsock。",true);
                 }
                 var cancel=new Button{Text="取消",AutoSize=true,DialogResult=DialogResult.Cancel};
                 dialog.CancelButton=cancel;panel.Controls.Add(cancel);
@@ -45,11 +45,11 @@ namespace Norain {
             string detail;
             switch(action){
                 case "uninstall -purge":
-                    detail="将永久删除本安装主网络及所有子网络的私钥、成员表、授权、设置及传输记录。无法用原身份重新加入。确认完全卸载？";
+                    detail="将永久删除本安装主网络、子网络和已归档网络的私钥、成员表、托管证书、应用代理凭据、授权、设置及传输记录。无法用原身份重新加入。确认完全卸载？";
                     break;
                 case "uninstall":detail="将退出并卸载 Norain，保留网络和个人配置。请先关闭其他网络。继续？";break;
-                case "recover -force":detail="将停止本机所有 Norain 节点，代理和传输会中断。恢复 Norain 改动的全局 DNS、路由和手动代理，保留程序和身份。继续？";break;
-                case "reset":detail="将退出当前网络核心，恢复默认偏好并撤销本机出口授权。保留设备身份、成员和传输记录。继续？";break;
+                case "recover -force":detail="将停止本机全部 Norain 节点，清除所有网卡手动 DNS、本地 NRPT 规则和 DNS 缓存，重置 Winsock。\n\n包括你和其他软件添加的 DNS 设置，可能中断 VPN 和内网解析。请先保存需要的配置。保留静态 IP、网关和网络身份。完成后请重启电脑。继续？";break;
+                case "reset":detail="将退出当前网络核心，恢复默认偏好并撤销本机出口授权。托管证书、ACME 账户密钥和应用代理凭据将被清除。保留设备身份、成员和传输记录。继续？";break;
                 case "repair":
                     using(var pick=new OpenFileDialog{Title="选择官方同版本 Windows 便携 ZIP",Filter="Norain ZIP|*.zip",CheckFileExists=true}){
                         if(pick.ShowDialog(owner)!=DialogResult.OK)return null;

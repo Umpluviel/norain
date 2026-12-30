@@ -49,6 +49,7 @@ namespace Norain {
         Button retryNow;
         Label retryStatus,coreStatus;
         void ShowCoreVersion(Reply view){
+            authorityCoreVersion=view.CoreVersion;
             var name=string.IsNullOrWhiteSpace(view.CoreVersion)?"版本未声明":view.CoreVersion;
             coreStatus.Text="桌面  "+Program.Version+"    ·    核心  "+name+"    ·    "+
                 (view.DesktopAPI==0?"基础管理接口":"管理接口  "+view.DesktopAPI)+

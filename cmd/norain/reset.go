@@ -16,14 +16,14 @@ import (
 // An explicit allowlist, never a recursive directory delete. In particular,
 // transferred files, user documents and exported credentials stay in place.
 func (d profile) settingsFiles(purge bool) ([]string, error) {
-	names := []string{"provider.key", "provider-paused", "proxy-settings.json", "enhanced-rules.txt", "tun-name.txt", "desktop-reconnect", "desktop-retry", "desktop-tray-exit", "control-cache.json"}
+	names := []string{"provider.key", "provider-paused", "app-proxy.key", "acme.key", "proxy-settings.json", "enhanced-rules.txt", "tun-name.txt", "desktop-reconnect", "desktop-retry", "desktop-tray-exit", "control-cache.json"}
 	if purge {
 		if _, e := os.Lstat(d.path("device.key")); e == nil {
 			if _, e = d.keys(); e != nil {
 				return nil, errors.New("无法确认设备身份，已保留配置")
 			}
 		}
-		names = append(names, "status.json", "control.key", "node-errors.log", batchFile, "transfers.json", membershipFile, "network.nri", "device.key")
+		names = append(names, "status.json", "control.key", "node-errors.log", batchFile, slotsFile, "transfers.json", membershipFile, "network.nri", "device.key")
 	}
 	var files []string
 	for _, name := range names {
@@ -41,6 +41,9 @@ func (d profile) settingsFiles(purge bool) ([]string, error) {
 }
 
 func clearKnown(files []string) error {
+	if err := checkRemovable(files); err != nil {
+		return err
+	}
 	for _, path := range files {
 		if e := os.Remove(path); e != nil && !os.IsNotExist(e) {
 			return e
@@ -71,7 +74,7 @@ func (d profile) resetPreferences(args []string) (result error) {
 	if e != nil {
 		return e
 	}
-	fmt.Printf("恢复 %s 的初始设置，撤销出口及授权，清除代理规则、托盘和重连偏好。保留程序、身份、成员和传输记录。\n", d)
+	fmt.Printf("恢复 %s 的初始设置，撤销出口及授权，清除托管证书、ACME 账户密钥、应用代理凭据和偏好。保留程序、设备身份、成员和传输记录。\n", d)
 	for _, path := range files {
 		fmt.Println(filepath.Base(path))
 	}
@@ -86,8 +89,13 @@ func (d profile) resetPreferences(args []string) (result error) {
 	if e = d.checkParentLock(); e != nil {
 		return e
 	}
-	if _, e = os.Lstat(d.path("write.lock")); !os.IsNotExist(e) {
+	writer, e := instancelock.AcquireWriter(string(d))
+	if e != nil {
 		return errors.New("配置正在写入或升级")
+	}
+	defer writer.Close()
+	if e = d.checkParentLock(); e != nil {
+		return e
 	}
 	files, e = d.settingsFiles(false)
 	if e != nil {

@@ -26,6 +26,8 @@ type controlPlan struct {
 	lastTarget                  string
 	newHint, incompatible       bool
 	lastFailed                  bool
+	enrollmentRetries           int
+	hadConnection               bool
 }
 
 func (p *controlPlan) start(now time.Time, automatic, manual, wake bool) bool {
@@ -46,6 +48,7 @@ func (p *controlPlan) start(now time.Time, automatic, manual, wake bool) bool {
 }
 
 func (p *controlPlan) connected(now time.Time) {
+	p.hadConnection = true
 	p.incompatible = false
 	p.lastFailed = false
 	p.attempted, p.blocked = true, false
@@ -68,6 +71,23 @@ func (p *controlPlan) disconnected(now time.Time, backoff bool) {
 }
 
 var errUnexpectedPeer = errors.New("unexpected peer certificate")
+var errPendingEnrollment = errors.New("listener has not accepted enrollment")
+
+func remoteEnrollmentDenial(err error) bool {
+	var dial *websocket.DialError
+	if errors.As(err, &dial) {
+		err = dial.Err
+	}
+	var remote *net.OpError
+	if !errors.As(err, &remote) || remote.Op != "remote error" {
+		return false
+	}
+	switch remote.Err.Error() {
+	case "tls: bad certificate", "tls: unknown certificate authority", "tls: certificate unknown", "tls: certificate required":
+		return true
+	}
+	return false
+}
 
 func controlAuthFailure(err error) bool {
 	// websocket.DialError in x/net does not implement Unwrap.
@@ -91,7 +111,15 @@ func controlAuthFailure(err error) bool {
 
 func (p *controlPlan) failed(now time.Time, err error, backoff bool) {
 	p.lastFailed = true
-	if controlAuthFailure(err) {
+	if errors.Is(err, errPendingEnrollment) && !p.hadConnection && p.enrollmentRetries < 5 {
+		// Five additional attempts per signed revision, subject to the
+		// existing automatic/manual preference. Never relax mutual TLS.
+		p.next = now.Add(time.Second << p.enrollmentRetries)
+		p.enrollmentRetries++
+		p.reason = "入口暂未接受本机身份，等待签名成员表同步"
+		return
+	}
+	if errors.Is(err, errPendingEnrollment) || controlAuthFailure(err) {
 		p.blocked = true
 		p.next = time.Time{}
 		p.reason = "身份验证失败，已暂停自动重试，请核对成员资格和设备证书"

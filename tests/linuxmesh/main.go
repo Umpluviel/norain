@@ -26,7 +26,7 @@ func main() {
 	a := flag.String("v300", "", "3.0.0 Linux amd64 release ZIP")
 	b := flag.String("v301", "", "3.0.1 Linux amd64 release ZIP")
 	latest := flag.String("candidate", "", "candidate Linux amd64 release ZIP")
-	v := flag.String("version", "3.3.0", "expected candidate version")
+	v := flag.String("version", "3.3.1", "expected candidate version")
 	flag.Parse()
 	if *tools == "" || *a == "" || *b == "" || *latest == "" || *v == "" || flag.NArg() != 0 {
 		flag.Usage()

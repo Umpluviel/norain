@@ -21,7 +21,7 @@ if ($LASTEXITCODE) { throw '提取防火墙模块失败' }
 
 $candidate = 'build'
 $setup = 'Norain3-Setup-linux-amd64'
-$zip = 'Norain3-3.3.0-linux-amd64.zip'
+$zip = 'Norain3-3.3.1-linux-amd64.zip'
 $manifest = Get-Content -LiteralPath "$candidate/SHA256SUMS.txt"
 foreach ($file in $setup, $zip) {
     $hash = (Get-FileHash -LiteralPath "$candidate/$file").Hash
@@ -55,7 +55,7 @@ $v300 = Read-Host '3.0.0 原始 Linux 安装器路径'
 $v301 = Read-Host '3.0.1 原始 Linux 安装器路径'
 $iproute = Read-Host '已核验的 iproute2 及依赖包目录'
 $common = @('-tools','old/.norain/linux-test','-accel','tcg',
-    '-candidate',"$candidate/Norain3-3.3.0-linux-amd64.zip",
+    '-candidate',"$candidate/Norain3-3.3.1-linux-amd64.zip",
     '-setup',"$candidate/Norain3-Setup-linux-amd64")
 go run ./tests/tunguard @common -v300 $v300 -v301 $v301
 if ($LASTEXITCODE) { throw 'TUN 交接未通过' }

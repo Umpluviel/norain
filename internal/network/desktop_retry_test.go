@@ -86,6 +86,42 @@ func TestControlBackoff(t *testing.T) {
 	}
 }
 
+func TestSharedEnrollmentRetryBoundaries(t *testing.T) {
+	now := time.Now()
+	p := new(controlPlan)
+	for i := 0; i < 5; i++ {
+		if !p.start(now, true, false, false) {
+			t.Fatal("skipped eligible retry", i)
+		}
+		p.dialing = false
+		p.failed(now, errPendingEnrollment, true)
+		if p.blocked || p.next.Sub(now) != (time.Second<<i) || p.start(now, true, false, false) {
+			t.Fatalf("unexpected delay %+v", p)
+		}
+		now = p.next
+	}
+	p.failed(now, errPendingEnrollment, true)
+	if !p.blocked || p.start(now.Add(time.Hour), true, false, true) {
+		t.Fatal("registration retry loop did not stop")
+	}
+	p = &controlPlan{attempted: true}
+	p.failed(now, errPendingEnrollment, true)
+	if p.start(now.Add(time.Hour), false, false, true) {
+		t.Fatal("bypassed manual retry setting")
+	}
+	p.connected(now)
+	p.disconnected(now, true)
+	p.failed(now, errPendingEnrollment, true)
+	if !p.blocked {
+		t.Fatal("revoked identity kept retrying after an established session")
+	}
+	for _, e := range []error{errUnexpectedPeer, &net.OpError{Op: "remote error", Err: errors.New("tls: access denied")}, &net.OpError{Op: "remote error", Err: errors.New("tls: expired certificate")}} {
+		if remoteEnrollmentDenial(e) {
+			t.Fatal("treated persistent failure as delayed registration", e)
+		}
+	}
+}
+
 func TestControlPolicyBoundaries(t *testing.T) {
 	now := time.Now()
 	p := new(controlPlan)

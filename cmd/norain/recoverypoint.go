@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 
 	"norain.local/norain/internal/identity"
+	"norain.local/norain/internal/instancelock"
 	"norain.local/norain/internal/networks"
 )
 
@@ -20,7 +21,7 @@ func (d profile) parentProfile() (profile, bool) {
 
 func (d profile) checkParentLock() error {
 	if parent, child := d.parentProfile(); child {
-		if _, err := os.Lstat(parent.path("write.lock")); !os.IsNotExist(err) {
+		if err := instancelock.CheckWriter(string(parent)); err != nil {
 			return errors.New("主网络正在升级或更新配置，请稍后启动子网络")
 		}
 	}
@@ -44,7 +45,7 @@ func (d profile) checkChildren() error {
 // and arbitrary files in the user's profile. Recovery never replays a roster,
 // a grant, or a lease merely because the executable was rolled back.
 func profileFilesToSave() []string {
-	return []string{"device.key", "network.nri", membershipFile, "provider.key", "proxy-settings.json", "transfers.json", "provider-paused", "desktop-reconnect", "desktop-tray-exit", "enhanced-rules.txt", "tun-name.txt", "manual-proxy-lease.json", "dns-lease.json", "routes-recovery.json"}
+	return []string{"device.key", "network.nri", membershipFile, slotsFile, "provider.key", "app-proxy.key", "acme.key", "proxy-settings.json", "transfers.json", "provider-paused", "desktop-reconnect", "desktop-tray-exit", "enhanced-rules.txt", "tun-name.txt", "manual-proxy-lease.json", "dns-lease.json", "routes-recovery.json"}
 }
 
 type recoveryManifest struct {
@@ -84,8 +85,10 @@ func (d profile) snapshotProfile(dest string, original upgradeReport) error {
 		return errors.New("无法核实恢复目录的上级路径")
 	}
 	dest = filepath.Join(outParent, filepath.Base(dest))
-	if rel, err := filepath.Rel(filepath.Join(src, networks.Directory), dest); err == nil && filepath.IsLocal(rel) {
-		return errors.New("不能把快照保存为子网络")
+	for _, catalog := range []string{networks.Directory, networks.ArchiveDirectory} {
+		if rel, err := filepath.Rel(filepath.Join(src, catalog), dest); err == nil && filepath.IsLocal(rel) {
+			return errors.New("不能把快照保存为子网络或存入网络归档目录")
+		}
 	}
 	source, err := os.OpenRoot(string(d))
 	if err != nil {
@@ -118,7 +121,7 @@ func (d profile) snapshotProfile(dest string, original upgradeReport) error {
 	if err = cp.inspect(&check, true); err != nil {
 		return err
 	}
-	if check.DeviceID != original.DeviceID || check.OwnerID != original.OwnerID || check.RosterVersion != original.RosterVersion || check.IP != original.IP || check.State != original.State {
+	if check.DeviceID != original.DeviceID || check.OwnerID != original.OwnerID || check.RosterVersion != original.RosterVersion || check.IP != original.IP || check.State != original.State || check.Dissolved != original.Dissolved {
 		return errors.New("创建恢复点期间身份或名单发生变化")
 	}
 	backup, err := os.OpenRoot(dest)

@@ -140,8 +140,8 @@ func Start(ctx context.Context, k identity.Keys, r identity.Roster, opt Options)
 		expiry[m.IP] = cert.NotAfter
 		control[m.IP] = new(controlPlan)
 	}
-	if !expiry[me.IP].After(time.Now()) {
-		return nil, errors.New("local device certificate expired")
+	if err := me.Device.CheckCurrent(); err != nil {
+		return nil, err
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	n := &Node{
@@ -369,12 +369,15 @@ func (n *Node) maintain(now time.Time, wake bool) {
 }
 
 func (n *Node) via(ip netip.Addr) *link {
-	if l := n.links[ip]; l != nil {
+	if p := n.control[ip]; p != nil && p.incompatible {
+		return nil
+	}
+	if l := n.links[ip]; n.readyLink(l) {
 		return l
 	}
 	var best *link
 	for _, l := range n.links {
-		if slices.Contains(l.hello.Peers, ip) && (best == nil || l.peer.Less(best.peer)) {
+		if n.readyLink(l) && slices.Contains(l.hello.Peers, ip) && (best == nil || l.peer.Less(best.peer)) {
 			best = l
 		}
 	}

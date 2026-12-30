@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -17,7 +18,20 @@ const ServicePort = 40663
 
 type MemberHandler func(identity.Member, http.ResponseWriter, *http.Request)
 
-func (n *Node) ServeMembers(handle MemberHandler) (*http.Server, error) {
+type memberService struct {
+	server *http.Server
+	done   chan struct{}
+}
+
+func (s *memberService) Close() error {
+	// Close can run before Serve has registered its listener. Serve still
+	// owns that socket and closes it on return, even on early shutdown.
+	err := s.server.Close()
+	<-s.done
+	return err
+}
+
+func (n *Node) ServeMembers(handle MemberHandler) (io.Closer, error) {
 	l, e := n.Tunnel.ListenTCP(ServicePort)
 	if e != nil {
 		return nil, e
@@ -33,12 +47,14 @@ func (n *Node) ServeMembers(handle MemberHandler) (*http.Server, error) {
 		}
 		handle(m, w, r)
 	})
+	service := &memberService{server: s, done: make(chan struct{})}
 	go func() {
+		defer close(service.done)
 		if err := s.Serve(tls.NewListener(l, n.tlsConfig(nil))); err != nil && !errors.Is(err, http.ErrServerClosed) && n.ctx.Err() == nil {
 			n.fail(err)
 		}
 	}()
-	return s, nil
+	return service, nil
 }
 func (n *Node) MemberClient(peer identity.Member) *http.Client {
 	dst := netip.AddrPortFrom(peer.IP, ServicePort)

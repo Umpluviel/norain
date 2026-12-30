@@ -12,6 +12,8 @@ const (
 	MinimumProtocolVersion = 1
 	ProtocolVersion        = 1
 	endpointFeature        = "control-endpoint-v1"
+	authorityFeature       = "roster-authority-v1"
+	sharedFeature          = "roster-shared-v2"
 )
 
 type protocolOffer struct {
@@ -38,7 +40,7 @@ func programLabel(s string) string {
 func localOffer(program string) json.RawMessage {
 	b, _ := json.Marshal(protocolOffer{
 		Program: programLabel(program), Min: MinimumProtocolVersion, Max: ProtocolVersion,
-		Features: []string{endpointFeature},
+		Features: []string{endpointFeature, authorityFeature, sharedFeature},
 	})
 	return b
 }
@@ -53,12 +55,26 @@ func negotiate(raw json.RawMessage) agreement {
 		return agreement{state: "incompatible"}
 	}
 	result := agreement{state: "negotiated", version: min(offer.Max, ProtocolVersion), program: programLabel(offer.Program)}
-	if len(offer.Features) <= 64 && slices.Contains(offer.Features, endpointFeature) {
-		result.features = []string{endpointFeature}
+	if len(offer.Features) <= 64 {
+		for _, feature := range []string{endpointFeature, authorityFeature, sharedFeature} {
+			if slices.Contains(offer.Features, feature) {
+				result.features = append(result.features, feature)
+			}
+		}
 	}
 	return result
 }
 
 func (a agreement) endpoints() bool {
 	return a.state == "negotiated" && slices.Contains(a.features, endpointFeature)
+}
+
+func (a agreement) authority() bool {
+	return a.state == "negotiated" && slices.Contains(a.features, authorityFeature)
+}
+
+// An owner-managed peer may understand delegated actions but still assume
+// the root key is always an active member. Shared rosters require both.
+func (a agreement) supportsGovernance(shared bool) bool {
+	return a.authority() && (!shared || slices.Contains(a.features, sharedFeature))
 }

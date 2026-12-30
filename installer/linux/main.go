@@ -133,7 +133,7 @@ func main() {
 	}
 }
 func (o *options) confirm() bool {
-	fmt.Printf("Norain 3.3.0   当前用户安装\n程序  %s\n配置  %s\n运行中的本安装节点将短暂中断，随后按原参数恢复。\n", o.Dir, o.Profile)
+	fmt.Printf("Norain 3.3.1   当前用户安装\n程序  %s\n配置  %s\n运行中的本安装节点将短暂中断，随后按原参数恢复。\n", o.Dir, o.Profile)
 	reader := bufio.NewScanner(os.Stdin)
 	ask := func(label string, def bool) bool {
 		for {
@@ -169,7 +169,7 @@ func (o *options) chooseOptions() error {
 		}
 		return "FALSE"
 	}
-	b, err := exec.Command("zenity", "--list", "--checklist", "--no-markup", "--title=安装 Norain 3.3.0", "--width=560", "--height=340", "--text=安装目录  "+o.Dir+"\n设备配置  "+o.Profile+"\n运行中的本安装节点将短暂中断，随后按原参数恢复。", "--column=启用", "--column=代号", "--column=安装选项", "--hide-column=2", "--print-column=2", "--separator=|", "--ok-label=开始安装", check(o.Startup), "startup", "启用登录时自动组网（systemd 用户服务）", check(o.Path), "path", "将 norain3 命令添加到 PATH", check(o.Shortcut), "shortcut", "创建应用菜单快捷方式").Output()
+	b, err := exec.Command("zenity", "--list", "--checklist", "--no-markup", "--title=安装 Norain 3.3.1", "--width=560", "--height=340", "--text=安装目录  "+o.Dir+"\n设备配置  "+o.Profile+"\n运行中的本安装节点将短暂中断，随后按原参数恢复。", "--column=启用", "--column=代号", "--column=安装选项", "--hide-column=2", "--print-column=2", "--separator=|", "--ok-label=开始安装", check(o.Startup), "startup", "启用登录时自动组网（systemd 用户服务）", check(o.Path), "path", "将 norain3 命令添加到 PATH", check(o.Shortcut), "shortcut", "创建应用菜单快捷方式").Output()
 	if err != nil {
 		return err
 	}
@@ -185,7 +185,7 @@ func (o *options) graphical() error {
 		}
 		return err
 	}
-	bar := exec.Command("zenity", "--progress", "--title=安装 Norain 3.3.0", "--width=450", "--no-cancel", "--auto-close")
+	bar := exec.Command("zenity", "--progress", "--title=安装 Norain 3.3.1", "--width=450", "--no-cancel", "--auto-close")
 	pipe, err := bar.StdinPipe()
 	if err != nil {
 		return err

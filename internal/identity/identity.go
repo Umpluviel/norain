@@ -71,7 +71,48 @@ func (d Device) Validate() error {
 	return nil
 }
 
+// CheckCurrent is for new enrollment and startup only. Checking the wall
+// clock during historical replay would invalidate other members' rosters.
+func (d Device) CheckCurrent() error {
+	_, err := d.remainingValidity()
+	return err
+}
+
+func (d Device) remainingValidity() (time.Duration, error) {
+	c, err := x509.ParseCertificate(d.Cert)
+	if err != nil {
+		return 0, errors.New("设备证书无效，请核对原设备身份")
+	}
+	now := time.Now()
+	if now.Before(c.NotBefore) {
+		return 0, errors.New("设备证书尚未生效，请核对系统时间")
+	}
+	if !now.Before(c.NotAfter) {
+		return 0, fmt.Errorf("设备证书已于 %s 过期，请核对系统时间。请保留原密钥，在独立配置中申请新身份并重新邀请", c.NotAfter.UTC().Format(time.RFC3339))
+	}
+	return c.NotAfter.Sub(now), nil
+}
+
+// Never rotate the key behind an existing trust anchor. Give the operator
+// time to enroll a replacement and, when appropriate, transfer ownership.
+func (d Device) ExpiryWarning() string {
+	remaining, err := d.remainingValidity()
+	if err != nil {
+		return err.Error()
+	}
+	const day = 24 * time.Hour
+	if remaining > 30*day {
+		return ""
+	}
+	return fmt.Sprintf("设备证书将在 %d 天内过期，请提前申请新身份并交接权限。", (remaining+day-1)/day)
+}
+
 func Generate(name, addr string) (Keys, error) {
+	// Do not persist a host-only alias as an advertised listener. Keep
+	// legacy signed rosters readable even if such a listener is unusable.
+	if ap, err := netip.ParseAddrPort(addr); err == nil && SharedSubnet.Contains(ap.Addr().Unmap()) {
+		return Keys{}, errors.New("请使用物理网卡的监听地址，不能使用共享网卡地址")
+	}
 	pub, key, e := ed25519.GenerateKey(rand.Reader)
 	if e != nil {
 		return Keys{}, e
@@ -137,10 +178,22 @@ type Roster struct {
 	Version   uint64
 	Members   []Member
 	Signature []byte
+	Authority *Authority `json:",omitempty"`
 }
 
 func (r Roster) Owner() string {
+	// Shared networks pin the founding certificate for verification only.
+	// The founding member has no special authority and can be removed.
+	if r.Shared() {
+		if len(r.Authority.Base.Members) == 0 {
+			return ""
+		}
+		return r.Authority.Base.Members[0].ID()
+	}
 	if len(r.Members) == 0 {
+		if r.Dissolved() {
+			return r.Authority.Changes[len(r.Authority.Changes)-1].Actor
+		}
 		return ""
 	}
 	return r.Members[0].ID()
@@ -167,6 +220,13 @@ func (r Roster) ByIP(ip netip.Addr) (Member, bool) {
 func (r Roster) body() []byte { r.Signature = nil; return encoded(r) }
 
 func (r Roster) Verify(owner string) error {
+	if r.Authority != nil {
+		if owner == "" || owner != r.Owner() {
+			return errors.New("unexpected network owner")
+		}
+		_, err := r.replay()
+		return err
+	}
 	if r.Version == 0 || len(r.Members) < 1 || len(r.Members) > 254 || r.Owner() != owner || r.Members[0].IP != Subnet.Addr().Next() {
 		return errors.New("untrusted network or invalid version")
 	}
@@ -198,10 +258,25 @@ func (r Roster) sign(k Keys) (Roster, error) {
 }
 
 func Create(k Keys) (Roster, error) {
+	if err := k.Device.CheckCurrent(); err != nil {
+		return Roster{}, err
+	}
 	return (Roster{Members: []Member{{Device: k.Device, IP: Subnet.Addr().Next(), Joined: 1}}}).sign(k)
 }
 
 func (r Roster) Invite(k Keys, q Request) (Roster, error) {
+	if err := k.Device.CheckCurrent(); err != nil {
+		return Roster{}, fmt.Errorf("签发方: %w", err)
+	}
+	if err := q.Device.CheckCurrent(); err != nil {
+		return Roster{}, fmt.Errorf("申请方: %w", err)
+	}
+	if ep, err := netip.ParseAddrPort(q.Device.Address); err == nil && SharedSubnet.Contains(ep.Addr().Unmap()) {
+		return Roster{}, errors.New("申请使用了共享网卡虚拟地址，请用物理地址重新申请")
+	}
+	if r.Authority != nil {
+		return r.issue(k, change{AuditEntry: AuditEntry{Action: "invite", Target: q.Device.ID()}, Invitation: &q})
+	}
 	if e := r.Verify(k.Device.ID()); e != nil {
 		return Roster{}, e
 	}
@@ -220,6 +295,14 @@ func (r Roster) Invite(k Keys, q Request) (Roster, error) {
 }
 
 func (r Roster) Remove(k Keys, name string) (Roster, error) {
+	if r.Authority != nil {
+		for _, m := range r.Members {
+			if m.Name == name {
+				return r.issue(k, change{AuditEntry: AuditEntry{Action: "remove", Target: m.ID()}})
+			}
+		}
+		return Roster{}, errors.New("no removable member with that name")
+	}
 	if e := r.Verify(k.Device.ID()); e != nil {
 		return Roster{}, e
 	}

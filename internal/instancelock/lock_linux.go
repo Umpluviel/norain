@@ -17,3 +17,11 @@ func tryLock(f *os.File, exclusive bool) error {
 	}
 	return err
 }
+
+func openWriter(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW, 0600)
+}
+
+// Never fall back to an unowned empty marker on Linux. It would be
+// indistinguishable from an interrupted installer transaction.
+func transientMarker(_ string, cause error) (*os.File, error) { return nil, cause }

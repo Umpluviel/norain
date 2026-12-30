@@ -15,7 +15,7 @@ import (
 
 func requireRecoveryRights() error {
 	if !windows.GetCurrentProcessToken().IsElevated() {
-		return errors.New("请在管理员终端执行 norain3 recover -force")
+		return errors.New("请在管理员终端执行 norain3 recover -force -apply")
 	}
 	return nil
 }

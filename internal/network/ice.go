@@ -1,6 +1,7 @@
 package network
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
@@ -33,6 +34,7 @@ type signal struct {
 	ID, Ufrag, Password, Candidate string
 	Time                           int64
 	Signature                      []byte
+	RosterSignature                []byte `json:",omitempty"`
 }
 
 func (s signal) body() []byte { s.Signature = nil; b, _ := json.Marshal(s); return b }
@@ -47,11 +49,22 @@ func (n *Node) send(s *session, msg signal) {
 	msg.Relay = s.path.relay
 	msg.ID = s.id
 	msg.Time = time.Now().Unix()
+	if n.roster.Authority != nil {
+		msg.RosterSignature = n.roster.Signature
+	}
 	msg.Signature = ed25519.Sign(n.keys.Signer(), msg.body())
 	l.send(message{Signal: &msg})
 }
 
 func (n *Node) handleSignal(l *link, msg signal) {
+	// A relay may connect peers without a direct control channel. Bind the
+	// signed ICE exchange to the same authority branch on both ends.
+	if n.roster.Authority != nil && !bytes.Equal(n.roster.Signature, msg.RosterSignature) {
+		return
+	}
+	if p := n.control[msg.From]; p != nil && p.incompatible {
+		return
+	}
 	from, ok := n.roster.ByIP(msg.From)
 	if !ok || msg.From == n.me.IP || msg.From == msg.To || len(msg.ID) > 64 || len(msg.Candidate) > 1024 || len(msg.Ufrag) > 256 || len(msg.Password) > 256 {
 		return
@@ -63,7 +76,7 @@ func (n *Node) handleSignal(l *link, msg signal) {
 		return
 	}
 	if msg.To != n.me.IP {
-		if msg.From == l.peer && n.links[msg.To] != nil {
+		if msg.From == l.peer && n.readyLink(n.links[msg.To]) {
 			n.links[msg.To].send(message{Signal: &msg})
 		}
 		return
@@ -141,7 +154,9 @@ func (n *Node) agent(p path) (*ice.Agent, error) {
 		}
 		// Pion otherwise allocates TURN sockets on a wildcard address. The
 		// filter makes host, STUN and UDP TURN use explicit interface IPs.
-		opts = append(opts, ice.WithNet(real), ice.WithInterfaceFilter(func(name string) bool { return !strings.EqualFold(name, n.Tunnel.Name) }))
+		opts = append(opts, ice.WithNet(real), ice.WithInterfaceFilter(func(name string) bool {
+			return !strings.EqualFold(name, n.Tunnel.Name) && !physical.IsSharedInterface(name)
+		}))
 	}
 	opts = append(opts, ice.WithIPFilter(filter))
 	if n.opt.Loopback {

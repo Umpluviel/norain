@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
+	"norain.local/norain/internal/identity"
 	"norain.local/norain/internal/network/physical"
 )
 
@@ -258,6 +259,9 @@ func LocalDial(iface string) DialFunc {
 		addr, err := netip.ParseAddrPort(target)
 		if err != nil {
 			return nil, err
+		}
+		if physical.IsSharedInterface(dev.Name) || identity.IsVirtualIP(addr.Addr()) {
+			return nil, errForwardChanged
 		}
 		d := net.Dialer{}
 		physical.Bind(&d, dev, addr.Addr().Is4())

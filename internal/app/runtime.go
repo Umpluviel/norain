@@ -18,12 +18,15 @@ import (
 
 	"norain.local/norain/internal/identity"
 	"norain.local/norain/internal/network"
+	"norain.local/norain/internal/network/physical"
 	"norain.local/norain/internal/proxy"
 	"norain.local/norain/internal/resourceguard"
 	"norain.local/norain/internal/transfer"
 )
 
 type Request struct {
+	TLS                                                           *proxy.TLSOptions `json:",omitempty"`
+	Startup                                                       bool
 	PauseSystemProxy                                              bool
 	Action, Name, Peer, ID, Folder, Interface, Rules, Mode, Label string
 	Family                                                        string
@@ -38,6 +41,8 @@ type ExitView struct {
 	Checked                          time.Time
 }
 type Snapshot struct {
+	Shared                                                                                                                  bool
+	TLS                                                                                                                     proxy.TLSStatus
 	StartupSupported, HasProxyPolicy, LegacyProxy, AutoProxy, ProxyPending, RequestTunnel, AutoProvider, RegisteredProvider bool
 	StartupStatus                                                                                                           string
 	ProxyPreferenceError                                                                                                    string
@@ -60,6 +65,8 @@ type Snapshot struct {
 	Public                                                                                                                  proxy.Public
 }
 type Reply struct {
+	TLS            *proxy.TLSStatus `json:",omitempty"`
+	AppProxy       *AppProxyStatus  `json:",omitempty"`
 	Message, Error string
 	State          *Snapshot
 }
@@ -69,6 +76,7 @@ type record struct {
 	state string
 }
 type Runtime struct {
+	appProxy                    appProxy
 	selection                   *selector
 	physicalInterface           string
 	bypassError                 string
@@ -77,13 +85,14 @@ type Runtime struct {
 	dir                         string
 	dnsRestore                  func() error
 	membership                  Membership
+	departure                   leaveAttempt
 	ctx                         context.Context
 	cancel                      context.CancelFunc
 	node                        *network.Node
 	r                           identity.Roster
 	me                          identity.Member
 	clients                     map[string]*http.Client
-	api                         *http.Server
+	api                         io.Closer
 	files                       *transfer.Manager
 	provider                    *proxy.Provider
 	mu                          sync.RWMutex
@@ -152,6 +161,7 @@ func NewWithMembership(ctx context.Context, n *network.Node, r identity.Roster, 
 		return nil, e
 	}
 	a.files.Start()
+	a.restoreAppProxy()
 	go a.discover()
 	ok = true
 	go a.restorePreference()
@@ -161,6 +171,7 @@ func (a *Runtime) Close() error {
 	a.cancel()
 	a.change.Lock()
 	defer a.change.Unlock()
+	a.appProxy.stop()
 	e := a.stopProxy()
 	if a.provider != nil {
 		a.provider.Close()
@@ -169,7 +180,7 @@ func (a *Runtime) Close() error {
 		}
 	}
 	if a.api != nil {
-		a.api.Close()
+		e = errors.Join(e, a.api.Close())
 	}
 	if a.files != nil {
 		a.files.Wait()
@@ -181,15 +192,8 @@ func (a *Runtime) Close() error {
 }
 func (a *Runtime) member(m identity.Member, w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if r.URL.Path == "/membership/self" && r.Method == http.MethodDelete && a.me.ID() == a.r.Owner() && a.membership != nil {
-		// The authenticated source is the only member this call can remove.
-		next, e := a.membership.RemoveSelf(m)
-		if e != nil {
-			http.Error(w, "membership changed", http.StatusConflict)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(next)
+	if r.URL.Path == "/membership/self" && r.Method == http.MethodDelete && a.membership != nil {
+		a.confirmLeave(m, w, r)
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/files/") {
@@ -207,31 +211,6 @@ func (a *Runtime) member(m identity.Member, w http.ResponseWriter, r *http.Reque
 		return
 	}
 	http.NotFound(w, r)
-}
-func (a *Runtime) leave(ctx context.Context) error {
-	owner := a.r.Owner()
-	if a.me.ID() == owner {
-		return errors.New("建网者请关闭本机进程，或先移除其他成员")
-	}
-	if a.membership == nil {
-		return errors.New("当前节点无法保存成员表")
-	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodDelete, "https://norain.invalid/membership/self", nil)
-	res, e := a.clients[owner].Do(req)
-	if e != nil {
-		return errors.New("未收到建网者的退网确认，请检查连接和成员表。可先按 Ctrl+C 停止本机")
-	}
-	defer res.Body.Close()
-	var next identity.Roster
-	if res.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(res.Body, 2<<20)).Decode(&next) != nil || next.Version <= a.r.Version || next.Verify(owner) != nil {
-		return errors.New("未取得有效的退网确认，请检查建网者成员表")
-	}
-	if _, ok := next.Find(a.me.ID()); ok {
-		return errors.New("成员资格仍有效")
-	}
-	return a.membership.RecordLeave(next)
 }
 func (a *Runtime) discover() {
 	t := time.NewTicker(2 * time.Second)
@@ -337,6 +316,7 @@ func (a *Runtime) state() Snapshot {
 	if a.engine != nil {
 		s.ProxyStats = a.engine.Stats()
 	}
+	s.Shared = a.r.Shared()
 	s.SystemProxyPaused = a.restoreProxy != nil
 	s.ProxyPreferenceError = a.preferenceError
 	s.StartupSupported = true
@@ -353,7 +333,11 @@ func (a *Runtime) state() Snapshot {
 	if why := a.provider.StartupError(); why != "" {
 		s.StartupStatus = why
 	}
+	if s.StartupStatus == "" {
+		s.StartupStatus = a.me.Device.ExpiryWarning()
+	}
 	s.FirewallError = a.provider.FirewallError()
+	s.TLS = a.provider.TLSStatus()
 	s.BypassError = a.bypassError
 	s.Family = a.family
 	s.WholeNetwork = cfg.WholeNetwork
@@ -365,7 +349,7 @@ func (a *Runtime) state() Snapshot {
 	}
 	ifaces, _ := net.Interfaces()
 	for _, i := range ifaces {
-		if i.Flags&net.FlagUp != 0 && i.Flags&net.FlagLoopback == 0 && !strings.EqualFold(i.Name, a.node.Tunnel.Name) {
+		if i.Flags&net.FlagUp != 0 && i.Flags&net.FlagLoopback == 0 && !strings.EqualFold(i.Name, a.node.Tunnel.Name) && !physical.IsSharedInterface(i.Name) {
 			s.Interfaces = append(s.Interfaces, i.Name)
 		}
 	}
@@ -535,6 +519,9 @@ func (a *Runtime) use(q Request, saved *proxyPreference) error {
 	if e != nil {
 		return e
 	}
+	if physical.IsSharedInterface(dev.Name) {
+		return errors.New("共享虚拟网卡不能用作物理出口")
+	}
 	family := "custom"
 	var dns netip.Addr
 	if len(capture) == 0 {
@@ -643,7 +630,7 @@ func (a *Runtime) Do(ctx context.Context, q Request) (Reply, error) {
 		if err := a.leave(ctx); err != nil {
 			return out, err
 		}
-		out.Message = "建网者已确认退网。重新加入需要新的签名邀请。"
+		out.Message = "已收到签名退网确认。重新加入需要新的签名邀请。"
 		return out, nil
 	case "state":
 		s := a.state()
@@ -660,6 +647,17 @@ func (a *Runtime) Do(ctx context.Context, q Request) (Reply, error) {
 	case "accept", "reject", "pause", "resume", "cancel":
 		return out, a.files.Action(q.ID, q.Action, q.Folder)
 	case "export":
+		if (q.Label == "") == (q.Peer == "") {
+			return out, errors.New("请指定一个网内出口或公网订阅标签")
+		}
+		if q.Label != "" {
+			data, err := a.provider.ExportSubscription(q.Label)
+			if err != nil {
+				return out, err
+			}
+			out.Message = string(data)
+			return out, nil
+		}
 		x, ok := a.lookup(q.Peer)
 		if !ok {
 			return out, errors.New("出口不可用")
@@ -670,8 +668,30 @@ func (a *Runtime) Do(ctx context.Context, q Request) (Reply, error) {
 		url, e := a.provider.Issue(ctx, q.Label)
 		out.Message = url
 		return out, e
+	case "reissue":
+		url, e := a.provider.Reissue(ctx, q.Label)
+		out.Message = url
+		return out, e
 	case "revoke":
 		return out, a.provider.Revoke(q.Label)
+	case "tls-status", "tls-issue", "tls-renew":
+		if q.Action == "tls-issue" {
+			if q.TLS == nil || !q.TLS.AgreeTOS {
+				return out, errors.New("请先阅读并接受证书颁发机构的服务条款")
+			}
+			if err := a.provider.IssueTLS(ctx, *q.TLS); err != nil {
+				return out, err
+			}
+			out.Message = "已提交证书申请，可在证书状态中查看结果"
+		} else if q.Action == "tls-renew" {
+			if err := a.provider.RenewTLS(ctx); err != nil {
+				return out, err
+			}
+			out.Message = "已提交续签任务，可在证书状态中查看结果"
+		}
+		status := a.provider.TLSStatus()
+		out.TLS = &status
+		return out, nil
 	}
 	a.change.Lock()
 	defer a.change.Unlock()
@@ -679,6 +699,8 @@ func (a *Runtime) Do(ctx context.Context, q Request) (Reply, error) {
 		return out, errors.New("节点正在停止")
 	}
 	switch q.Action {
+	case "app-start", "app-stop", "app-credentials", "app-status", "app-startup", "app-revoke":
+		return a.appCommand(q)
 	case "startup-proxy":
 		if q.Name != "on" && q.Name != "off" {
 			return out, errors.New("启动选项无效")

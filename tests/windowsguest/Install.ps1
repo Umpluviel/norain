@@ -46,7 +46,7 @@ function Get-NorainGuestPackage([string]$Media,[ValidateSet('3.0.0','3.0.1','can
         '3.0.0' = @('89063d1a9bc496ded30de502428474ec20678cb7870b85e1586247ff8488cd6f','71002d0f06aa4c6be94c45ff493ca1b649b721c10b89133b5bfa3e8f7085052e')
         '3.0.1' = @('0e90b85634e22e3ae592e09479ba2d56310addbf55d72bef47950f6fe173ea08','2e7c878bee96749a5fe9d694a47f24736e65115e3cbab8ba724f10ef19688ad9')
     }
-    $version = if ($Release -eq 'candidate') { '3.3.0' } else { $Release }
+    $version = if ($Release -eq 'candidate') { '3.3.1' } else { $Release }
     $folder = Join-Path $Media $Release
     $manifest = Get-Content -LiteralPath (Join-Path $folder 'SHA256SUMS.txt') -Encoding UTF8
     $files = @('Norain3-Setup.exe',"Norain3-$version-windows-amd64.zip")
@@ -335,7 +335,7 @@ function Assert-NorainGuestState($State,$Package,[bool]$Login,[switch]$Rebooted)
         $hkcu.OpenSubKey("$uninstall\GuestOtherApp").GetValue('DisplayName') -cne 'Guest Other Application') {
         throw 'Third-party registry values changed'
     }
-    $candidate=$Package.Version -eq '3.3.0'
+    $candidate=$Package.Version -eq '3.3.1'
     if ($candidate) {
         $registered=$hkcu.OpenSubKey("$uninstall\Norain3")
         if (!$registered -or $registered.GetValue('UninstallString') -cne ('"'+$desktop+'" -uninstall') -or
@@ -423,7 +423,7 @@ function Wait-NorainGuestDesktop($State,$Package,[switch]$Login) {
     if ($status.IP -ne '10.66.0.1' -or $status.Version -ne 1 -or $status.System -or $status.Mode -or $status.Port) {
         throw 'Virtual IP, roster or userspace mode changed'
     }
-    if ($Package.Version -eq '3.3.0') {
+    if ($Package.Version -eq '3.3.1') {
         $health = Invoke-NorainGuestCLI $cli $config @('upgrade','health','-pid',[string]$core[0].ProcessId,'-json','-timeout','20s') | ConvertFrom-Json
         if ($health.pid -ne $core[0].ProcessId -or $health.ip -ne $status.IP -or $health.verification -ne 'ready') {
             throw 'Installed core did not pass its independent heartbeat check'

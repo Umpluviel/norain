@@ -24,7 +24,7 @@ func LegacyProxyRequest(state Snapshot, roster identity.Roster, prefixes []netip
 	ip, err := netip.ParseAddr(state.IP)
 	self, ok := roster.ByIP(ip)
 	if err != nil || !ok || !state.System || state.Version != roster.Version || state.Device != self.Name ||
-		state.Owner != roster.Members[0].Name || strings.EqualFold(state.PhysicalInterface, state.TunName) ||
+		state.Shared != roster.Shared() || state.Owner != roster.Members[0].Name || strings.EqualFold(state.PhysicalInterface, state.TunName) ||
 		len(prefixes) == 0 || roster.Verify(roster.Owner()) != nil {
 		return Request{}, errHandoff
 	}
@@ -184,7 +184,8 @@ func validateHandoff(q Request, roster identity.Roster, self string) error {
 	seen := make(map[netip.Prefix]bool)
 	for i, p := range capture {
 		if p.String() != q.Capture[i] || p.Bits() < 1 || p.Addr().Is4In6() || p != p.Masked() || seen[p] ||
-			p.Bits() >= identity.Subnet.Bits() && identity.Subnet.Contains(p.Addr()) {
+			p.Bits() >= identity.Subnet.Bits() && identity.Subnet.Contains(p.Addr()) ||
+			p.Bits() >= identity.SharedSubnet.Bits() && identity.SharedSubnet.Contains(p.Addr()) {
 			return errHandoff
 		}
 		seen[p] = true

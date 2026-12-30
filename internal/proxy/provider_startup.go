@@ -56,5 +56,8 @@ func (p *Provider) Resume() error {
 	}
 	p.startupError = ""
 	p.syncFirewall(false)
+	if cfg.Public.managed() {
+		p.scheduleRenewalLocked()
+	}
 	return nil
 }

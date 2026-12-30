@@ -190,6 +190,9 @@ func test() {
 		upgrade("3.0.1")
 	}
 	require(absent("private0"), "last private TUN not released")
+	if strings.Contains(cli("/tmp", "help", "networks"), "tun -map") {
+		sharedAdapter()
+	}
 	after := ip("addr", "show", "dev", "external0")
 	fmt.Printf("CHECK external0 before=%q after=%q\n", before, after)
 	require(before == after, "external TUN or address changed")

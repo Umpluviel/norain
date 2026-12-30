@@ -18,7 +18,6 @@ import (
 	"golang.org/x/net/ipv4"
 	"golang.zx2c4.com/wireguard/device"
 	"golang.zx2c4.com/wireguard/tun"
-	"golang.zx2c4.com/wireguard/tun/netstack"
 
 	"norain.local/norain/internal/command"
 	"norain.local/norain/internal/identity"
@@ -31,7 +30,7 @@ type Tunnel struct {
 	Name string
 	Bind Bind
 	IP   netip.Addr
-	Net  *netstack.Net
+	Net  *userStack
 	wg   *device.Device
 	port *splitDevice
 }
@@ -64,7 +63,8 @@ func New(k identity.Keys, r identity.Roster, system bool, name string) (*Tunnel,
 		t.Name = name
 		nic, err = systemTUN(me.IP, name)
 	} else {
-		nic, t.Net, err = netstack.CreateNetTUN([]netip.Addr{me.IP}, nil, MTU)
+		t.Net, err = newUserStack(me.IP, r)
+		nic = t.Net
 	}
 	if err != nil {
 		return nil, err
@@ -94,11 +94,6 @@ func (t *Tunnel) Ping(ip netip.Addr, timeout time.Duration) error {
 	if t.Net == nil {
 		return errors.New("use operating system ping in TUN mode")
 	}
-	p, e := t.Net.DialPingAddr(t.IP, ip)
-	if e != nil {
-		return e
-	}
-	defer p.Close()
 	nonce := make([]byte, 24)
 	rand.Read(nonce)
 	msg := icmp.Message{Type: ipv4.ICMPTypeEcho, Body: &icmp.Echo{Seq: 1, Data: nonce}}
@@ -106,21 +101,16 @@ func (t *Tunnel) Ping(ip netip.Addr, timeout time.Duration) error {
 	if e != nil {
 		return e
 	}
-	p.SetReadDeadline(time.Now().Add(timeout))
-	if _, e = p.Write(b); e != nil {
-		return e
-	}
-	buf := make([]byte, 1500)
-	n, from, e := p.ReadFrom(buf)
+	buf, from, e := t.Net.echo(ip, b, timeout)
 	if e != nil {
 		return e
 	}
-	reply, e := icmp.ParseMessage(1, buf[:n])
+	reply, e := icmp.ParseMessage(1, buf)
 	if e != nil {
 		return e
 	}
 	echo, ok := reply.Body.(*icmp.Echo)
-	if !ok || reply.Type != ipv4.ICMPTypeEchoReply || !bytes.Equal(nonce, echo.Data) || from.String() != ip.String() {
+	if !ok || reply.Type != ipv4.ICMPTypeEchoReply || !bytes.Equal(nonce, echo.Data) || from != ip {
 		return fmt.Errorf("invalid ping reply from %s", from)
 	}
 	return nil

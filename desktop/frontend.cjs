@@ -23,7 +23,7 @@ function present(reply){
   for(const field of ['Peers','Exits','Interfaces','Allow','Labels','Jobs'])s[field]??=[]
   s.Badge=s.Device+'   /   '+s.IP+'     ·     '+(s.System?'系统 TUN':'用户态网络')
   const online=s.Peers.filter(p=>p.Path!=='unreachable').length
-  s.Summary='建网者  '+s.Owner+'    ·    '+online+' / '+s.Peers.length+' 个对端路径可用'
+  s.Summary=(s.Shared?'全员共管':'建网者  '+s.Owner)+'    ·    '+online+' / '+s.Peers.length+' 个对端路径可用'
   if(s.FirewallError)s.Summary+='    ·    请检查虚拟网卡防火墙'
   for(const p of s.Peers){
     p.Route=p.Path==='unreachable'?'暂无路径':(p.Path.startsWith('TURN')?'中继':'直连')+(p.Path.includes('udp6')?'  ·  IPv6':'  ·  IPv4')

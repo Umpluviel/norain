@@ -95,8 +95,10 @@ func (d profile) local() (*admin, error) {
 }
 
 func (d profile) openControl(desktop bool) (*admin, error) {
-	if e := os.MkdirAll(string(d), 0700); e != nil {
-		return nil, e
+	if _, child := d.parentProfile(); !child {
+		if e := os.MkdirAll(string(d), 0700); e != nil {
+			return nil, e
+		}
 	}
 	lock, e := instancelock.Acquire(string(d))
 	if e != nil {
@@ -232,12 +234,21 @@ func (a *admin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if r.URL.Path != "/api" || r.Method != "POST" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+a.Token)) != 1 {
+	if (r.URL.Path != "/api" && r.URL.Path != "/mesh-tun") || r.Method != "POST" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+a.Token)) != 1 {
 		http.Error(w, "forbidden", 403)
 		return
 	}
+	if r.URL.Path == "/mesh-tun" {
+		a.serveSharedPort(w, r)
+		return
+	}
 	var q app.Request
-	if e := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&q); e != nil {
+	local := struct {
+		*app.Request
+		AuthorityArgs []string
+		SHA256        string
+	}{Request: &q}
+	if e := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&local); e != nil {
 		http.Error(w, "invalid JSON", 400)
 		return
 	}
@@ -261,6 +272,23 @@ func (a *admin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer func() { _ = http.NewResponseController(w).Flush(); a.once.Do(func() { close(a.stop) }) }()
 	case "startup":
 		out.Message, err = a.d.startup(q.Name)
+	case "access-review", "access-history":
+		if rt == nil {
+			err = errors.New("请先启动建网者节点")
+			break
+		}
+		err = a.d.locked(func() error {
+			current, e := a.d.read()
+			if e != nil {
+				return e
+			}
+			out.Message, e = rt.ExitAccess(current, q)
+			return e
+		})
+	case "authority":
+		var text strings.Builder
+		err = a.d.authority(local.AuthorityArgs, &text)
+		out.Message = text.String()
 	case "explain":
 		if q.Mode == "enhanced" {
 			_, err = proxy.Enhanced(q.Rules, "PROXY")
@@ -269,19 +297,63 @@ func (a *admin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		out.Message, err = proxy.Explain(q.Name, q.Peer, q.Rules)
-	case "create", "request", "invite", "join", "remove":
-		err = a.d.locked(func() error {
-			return a.d.manage(q.Action, []string{"-name", q.Name, "-id", q.ID, "-addr", q.Peer, "-file", q.Folder})
-		})
-		if err == nil {
-			k, _ := a.d.keys()
-			path := a.d.path("network.nri")
-			if q.Action == "request" {
-				path = a.d.path(k.Device.Name + ".request")
-			}
-			path, _ = filepath.Abs(path)
-			out.Message = path + "\n设备指纹 " + k.Device.ID()
+	case "join-preview":
+		k, e := a.d.keys()
+		if e != nil {
+			err = e
+			break
 		}
+		next, digest, e := a.d.checkInvitation(k, q.Folder, q.ID, local.SHA256)
+		if e != nil {
+			err = e
+			break
+		}
+		raw, e := json.Marshal(map[string]any{"shared": next.Shared(), "sha256": digest})
+		out.Message, err = string(raw), e
+	case "create", "create-shared", "request", "invite", "join", "remove":
+		err = a.d.registration(q.Action, func() error {
+			action := q.Action
+			args := []string{"-name", q.Name, "-id", q.ID, "-addr", q.Peer, "-file", q.Folder}
+			if action == "create-shared" {
+				action = "create"
+				args = append(args, "-shared")
+			} else if action == "join" && local.SHA256 != "" {
+				args = append(args, "-sha256", local.SHA256)
+			}
+			if e := a.d.manage(action, args); e != nil {
+				return e
+			}
+			path := a.d.path("network.nri")
+			var fingerprint string
+			switch q.Action {
+			case "invite", "create-shared":
+				// The signer may be an ordinary member. Give the invitee the
+				// actual trust anchor from the committed revision, under lock.
+				roster, e := a.d.read()
+				if e != nil {
+					return e
+				}
+				fingerprint = "建网者指纹 " + roster.Owner()
+				if roster.Shared() {
+					fingerprint = "全员共管网络指纹 " + roster.Owner()
+				}
+			default:
+				k, e := a.d.keys()
+				if e != nil {
+					return e
+				}
+				if q.Action == "request" {
+					path = a.d.path(k.Device.Name + ".request")
+				}
+				fingerprint = "设备指纹 " + k.Device.ID()
+			}
+			absolute, e := filepath.Abs(path)
+			if e != nil {
+				return e
+			}
+			out.Message = absolute + "\n" + fingerprint
+			return nil
+		})
 	default:
 		if rt == nil {
 			if q.Action != "state" {
@@ -298,6 +370,15 @@ func (a *admin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(out)
 }
 func (d profile) invoke(ctx context.Context, args []string) error {
+	if len(args) > 1 && args[0] == "proxy" && args[1] == "access" {
+		return d.exitAccess(ctx, args[2:], os.Stdout)
+	}
+	if len(args) > 1 && args[0] == "proxy" && slices.Contains([]string{"tls", "issue", "reissue", "revoke", "export"}, args[1]) {
+		return d.publicCommand(ctx, args[1:], os.Stdout)
+	}
+	if len(args) > 1 && args[0] == "proxy" && args[1] == "app" {
+		return d.appProxyCommand(ctx, args[2:], os.Stdout)
+	}
 	if len(args) > 1 && args[0] == "proxy" && args[1] == "explain" {
 		f := flag.NewFlagSet("proxy explain", flag.ContinueOnError)
 		target := f.String("target", "", "域名或 IP")
@@ -333,7 +414,7 @@ func (d profile) invoke(ctx context.Context, args []string) error {
 	action := args[1]
 	kind := args[0]
 	if (kind == "file" && !slices.Contains([]string{"send", "list", "show", "accept", "reject", "pause", "resume", "cancel"}, action)) ||
-		(kind == "proxy" && !slices.Contains([]string{"startup-proxy", "startup-provider", "resume-provider", "provide", "withdraw", "use", "rules", "stop", "list", "measure", "issue", "revoke", "export"}, action)) {
+		(kind == "proxy" && !slices.Contains([]string{"startup-proxy", "startup-provider", "resume-provider", "provide", "withdraw", "use", "rules", "stop", "list", "measure"}, action)) {
 		return errors.New(usage)
 	}
 	q := app.Request{Action: action}
@@ -346,13 +427,11 @@ func (d profile) invoke(ctx context.Context, args []string) error {
 	f.StringVar(&q.Peer, "exit", "", "出口成员")
 	f.StringVar(&q.Interface, "iface", "", "物理网卡")
 	f.StringVar(&q.Mode, "mode", "global", "auto / enhanced / global / include / exclude / custom")
-	f.StringVar(&q.Label, "label", "", "独立公网授权名称")
 	allow := f.String("allow", "", "成员名，逗号分隔")
 	capture := f.String("capture", "", "只接管列出的 CIDR，不改系统 DNS")
 	family := f.String("family", "", "代理地址族 auto（默认）/ both / 4 / 6")
 	port := f.Uint("port", 1080, "网内端口")
 	rules := f.String("rules", "", "规则文件")
-	outFile := f.String("out", "", "导出的单节点订阅文件")
 	pub := f.String("public", "", "公网 TLS 配置 JSON 文件")
 	if e = f.Parse(args[2:]); e != nil {
 		return e
@@ -392,10 +471,6 @@ func (d profile) invoke(ctx context.Context, args []string) error {
 		}
 	}
 	switch action {
-	case "export":
-		if *outFile == "" {
-			return errors.New("请用 -out 指定保存位置")
-		}
 	case "list", "show":
 		q.Action = "state"
 	case "send":
@@ -466,14 +541,6 @@ func (d profile) invoke(ctx context.Context, args []string) error {
 		}
 		result.State.Jobs = nil
 		return enc.Encode(result.State)
-	}
-	if action == "export" {
-		h, e := os.OpenFile(*outFile, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if e != nil {
-			return e
-		}
-		_, e = h.WriteString(result.Message)
-		return errors.Join(e, h.Close())
 	}
 	if result.Message != "" {
 		fmt.Println(result.Message)

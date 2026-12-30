@@ -13,6 +13,7 @@ import (
 	"github.com/pion/transport/v5/stdnet"
 
 	"norain.local/norain/internal/identity"
+	"norain.local/norain/internal/network/tunnel"
 )
 
 type ICE struct {
@@ -78,11 +79,14 @@ func Route(target netip.AddrPort, skip string) (*net.Interface, bool, error) {
 	return dev, prefix.Contains(target.Addr()), err
 }
 
-// Underlay excludes the entire mesh range and the proxy adapter's IPv6.
-// Both are shared by all profiles regardless of the chosen TUN name.
+// Underlay excludes both the signed mesh and all local shared-TUN views.
 func Underlay(ip netip.Addr) bool {
-	return ip.IsGlobalUnicast() && !ip.Is4In6() && !identity.Subnet.Contains(ip) &&
+	return ip.IsGlobalUnicast() && !ip.Is4In6() && !identity.IsVirtualIP(ip) &&
 		ip != netip.MustParseAddr("fd66:6e6f:7261:696e::1")
+}
+
+func IsSharedInterface(name string) bool {
+	return strings.EqualFold(name, tunnel.SharedAdapterName)
 }
 
 func interfaceFor(ip netip.Addr, skip string) (*net.Interface, netip.Prefix, error) {
@@ -96,7 +100,7 @@ func interfaceFor(ip netip.Addr, skip string) (*net.Interface, netip.Prefix, err
 	var selected *net.Interface
 	var prefix netip.Prefix
 	for _, dev := range devices {
-		if dev.Flags&net.FlagUp == 0 || dev.Flags&net.FlagLoopback != 0 || strings.EqualFold(dev.Name, skip) {
+		if dev.Flags&net.FlagUp == 0 || dev.Flags&net.FlagLoopback != 0 || strings.EqualFold(dev.Name, skip) || IsSharedInterface(dev.Name) {
 			continue
 		}
 		locals, err := dev.Addrs()

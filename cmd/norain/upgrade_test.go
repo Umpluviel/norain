@@ -112,7 +112,7 @@ func TestUpgradeEmptyAndPending(t *testing.T) {
 }
 
 func TestUpgradeRejectsDamagedState(t *testing.T) {
-	for _, name := range []string{"device.key", "network.nri", membershipFile, "desktop-reconnect", "proxy-settings.json", "control.key", "provider.key", "transfers.json", "enhanced-rules.txt", "tun-name.txt"} {
+	for _, name := range []string{"device.key", "network.nri", membershipFile, "desktop-reconnect", "proxy-settings.json", "control.key", "provider.key", "app-proxy.key", "acme.key", "transfers.json", "enhanced-rules.txt", "tun-name.txt"} {
 		t.Run(name, func(t *testing.T) {
 			d, _, _ := testOwner(t)
 			if err := os.WriteFile(d.path(name), []byte("do-not-print!"), 0600); err != nil {

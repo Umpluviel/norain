@@ -6,7 +6,7 @@ import (
 	"net/netip"
 	"runtime"
 
-	"norain.local/norain/internal/identity"
+	"norain.local/norain/internal/network/physical"
 )
 
 // SyncBypass is serialized with installation/removal by Runtime.change.
@@ -15,11 +15,13 @@ import (
 func (r *RouteSet) SyncBypass(e *Engine, addresses []netip.Addr) error {
 	want := map[netip.Addr]bool{}
 	for ip := range r.static {
-		want[ip] = true
+		if physical.Underlay(ip) && ip.Zone() == "" {
+			want[ip] = true
+		}
 	}
 	for _, addr := range addresses {
 		ip := addr.Unmap()
-		if !ip.IsGlobalUnicast() || ip.Zone() != "" || identity.Subnet.Contains(ip) {
+		if !physical.Underlay(ip) || ip.Zone() != "" {
 			continue
 		}
 		for _, prefix := range r.capture {

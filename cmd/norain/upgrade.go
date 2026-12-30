@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -14,6 +13,7 @@ import (
 	"time"
 
 	"norain.local/norain/internal/app"
+	"norain.local/norain/internal/identity"
 	"norain.local/norain/internal/instancelock"
 	"norain.local/norain/internal/network"
 	"norain.local/norain/internal/network/tunnel"
@@ -46,6 +46,8 @@ type upgradeReport struct {
 	Verification    string `json:"verification,omitempty"`
 	OfflineCheck    bool   `json:"offline_check"`
 	State           string `json:"state"`
+	Dissolved       bool   `json:"dissolved,omitempty"`
+	Shared          bool   `json:"shared,omitempty"`
 	DeviceID        string `json:"device_id,omitempty"`
 	OwnerID         string `json:"owner_id,omitempty"`
 	IP              string `json:"ip,omitempty"`
@@ -160,11 +162,29 @@ func (d profile) upgrade(args []string, out io.Writer) error {
 		if report.DeviceID != "" {
 			fmt.Fprintln(out, "设备指纹", report.DeviceID)
 		}
-		if report.OwnerID != "" {
+		if report.Shared {
+			fmt.Fprintf(out, "全员共管  网络指纹 %s  成员表 v%d  已解散=%t\n", report.OwnerID, report.RosterVersion, report.Dissolved)
+		} else if report.Dissolved {
+			fmt.Fprintf(out, "网络已解散，保留建网者指纹 %s 和签名解散记录 v%d。\n", report.OwnerID, report.RosterVersion)
+		} else if report.State == "revoked" {
+			fmt.Fprintf(out, "已退出或被移除，保留建网者指纹 %s 和签名成员表 v%d，重新加入需要新版邀请。\n", report.OwnerID, report.RosterVersion)
+		} else if report.OwnerID != "" {
 			fmt.Fprintf(out, "建网者指纹 %s  成员表 v%d  虚拟地址 %s\n", report.OwnerID, report.RosterVersion, report.IP)
 		}
 	}
 	return err
+}
+
+// The roster must already have passed d.read. Absence alone can also mean
+// someone copied a different network's roster into this profile. Require the
+// exact local checkpoint or signed history proving a committed departure.
+func (d profile) verifiedDeparture(deviceID string, r identity.Roster) bool {
+	if _, present := r.Find(deviceID); present {
+		return false
+	}
+	m, err := d.markFor(r)
+	return err == nil && m.Device == deviceID && (m.matches(r) ||
+		r.ProvesDeparture(deviceID, m.Owner, m.Version, m.Signature, m.Managed))
 }
 
 func (d profile) inspect(report *upgradeReport, allowEmpty bool) error {
@@ -183,7 +203,7 @@ func (d profile) inspect(report *upgradeReport, allowEmpty bool) error {
 		if err != nil || busy {
 			return errors.New("核心锁被占用或无法检查，请先正常退出节点并等待升级结束")
 		}
-		if _, err := os.Lstat(d.path("write.lock")); !os.IsNotExist(err) {
+		if err := instancelock.CheckWriter(dir); err != nil {
 			return errors.New("配置写入锁被占用或无法检查，请先确认其他操作已完成")
 		}
 	}
@@ -220,14 +240,13 @@ func (d profile) inspect(report *upgradeReport, allowEmpty bool) error {
 	if err != nil {
 		return errors.New("无法验证 device.key，请恢复原设备密钥")
 	}
-	cert, err := x509.ParseCertificate(k.Device.Cert)
-	now := time.Now()
-	if err != nil || now.Before(cert.NotBefore) || now.After(cert.NotAfter) {
-		return errors.New("设备证书不在有效期内，请检查系统时间和原证书")
+	if err := k.Device.CheckCurrent(); err != nil {
+		return err
 	}
 	report.DeviceID = k.Device.ID()
 	if !present["network.nri"] {
-		if present[membershipFile] || present["provider.key"] || present["transfers.json"] || present["proxy-settings.json"] {
+		m, markErr := d.mark()
+		if markErr != nil || m.Version != 0 || (m.Next != nil && m.Device != report.DeviceID) || present["provider.key"] || present["acme.key"] || present["app-proxy.key"] || present["transfers.json"] || present["proxy-settings.json"] {
 			return errors.New("已有网络相关数据但缺少 network.nri，请恢复最新签名成员表")
 		}
 		report.State = "pending"
@@ -237,11 +256,11 @@ func (d profile) inspect(report *upgradeReport, allowEmpty bool) error {
 	if err != nil {
 		return errors.New("network.nri 验签或 membership.guard 版本校验失败，请核对原身份和最新成员表")
 	}
-	me, ok := r.Find(report.DeviceID)
-	if !ok {
-		return errors.New("本机不在签名成员表中，可能已退出、被撤销或配置不匹配，不能确认原成员资格")
+	me, member := r.Find(report.DeviceID)
+	if !member && !d.verifiedDeparture(report.DeviceID, r) {
+		return errors.New("本机不在签名成员表中，缺少匹配的退网版本记录，请核对原身份和最新签名成员表")
 	}
-	if !bytes.Equal(me.WireKey, k.Device.WireKey) || me.Name != k.Device.Name {
+	if member && (!bytes.Equal(me.WireKey, k.Device.WireKey) || me.Name != k.Device.Name) {
 		return errors.New("设备密钥或名称与签名成员表不一致")
 	}
 	if err := proxy.ValidateProvider(dir, r); err != nil {
@@ -257,15 +276,28 @@ func (d profile) inspect(report *upgradeReport, allowEmpty bool) error {
 	if !report.DeferredHistory && transfer.ValidateHistoryVersion(dir, r.Version) != nil {
 		return errors.New("transfers.json 传输记录无效或引用了更新的成员表")
 	}
-	report.RosterVersion, report.OwnerID, report.IP = r.Version, r.Owner(), me.IP.String()
+	report.RosterVersion, report.OwnerID = r.Version, r.Owner()
+	report.Shared = r.Shared()
+	if !member {
+		report.State, report.IP = "revoked", ""
+		report.Dissolved = r.Dissolved()
+		return nil
+	}
+	report.IP = me.IP.String()
 	report.State = "member"
-	if report.OwnerID == report.DeviceID {
+	if !report.Shared && report.OwnerID == report.DeviceID {
 		report.State = "owner"
 	}
 	return nil
 }
 
 func (d profile) inspectSettings(present map[string]bool) error {
+	if present["app-proxy.key"] && app.ValidateAppProxy(string(d)) != nil {
+		return errors.New("app-proxy.key 应用代理配置无效或无法读取")
+	}
+	if present["acme.key"] && proxy.ValidateTLS(string(d)) != nil {
+		return errors.New("acme.key 证书配置无效或无法读取")
+	}
 	if err := app.ValidateProxyPreference(string(d)); err != nil {
 		return errors.New("proxy-settings.json 代理设置无效或无法读取")
 	}

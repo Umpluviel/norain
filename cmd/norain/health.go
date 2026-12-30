@@ -52,6 +52,16 @@ func (d profile) verifiedAction(ctx context.Context, ep endpoint, want int, acti
 }
 
 func (d profile) verifiedRequest(ctx context.Context, ep endpoint, want int, q app.Request) (*app.Snapshot, int, error) {
+	reply, pid, err := d.verifiedReply(ctx, ep, want, q)
+	if err != nil {
+		return nil, 0, err
+	}
+	return reply.State, pid, nil
+}
+
+// Check the process and profile again on the connected socket before sending
+// the bearer token. Commands returning local credentials use this path too.
+func (d profile) verifiedReply(ctx context.Context, ep endpoint, want int, q app.Request) (*app.Reply, int, error) {
 	if want == 0 {
 		want = ep.PID
 	}
@@ -91,10 +101,13 @@ func (d profile) verifiedRequest(ctx context.Context, ep endpoint, want int, q a
 	}
 	defer res.Body.Close()
 	var reply app.Reply
-	if res.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(res.Body, 64<<20)).Decode(&reply) != nil || reply.Error != "" {
+	if res.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(res.Body, 64<<20)).Decode(&reply) != nil {
 		return nil, 0, errors.New("控制接口未返回有效的节点状态")
 	}
-	return reply.State, want, nil
+	if reply.Error != "" {
+		return nil, 0, errors.New(reply.Error)
+	}
+	return &reply, want, nil
 }
 
 func (d profile) health(report *upgradeReport, pid int, timeout time.Duration, migration policyMigration) error {
@@ -111,6 +124,11 @@ func (d profile) health(report *upgradeReport, pid int, timeout time.Duration, m
 	for {
 		current := *report
 		last = d.healthOnce(ctx, &current, pid)
+		if current.State == "revoked" {
+			// A desktop may be waiting for a new invitation. It has no
+			// active network to hand over, even when its local API answers.
+			return errors.New("本机已退出或被移除，请先停止该节点，再进行离线升级")
+		}
 		if last == nil && restore != nil {
 			if pinned == (endpoint{}) {
 				pinned = current.endpoint
@@ -197,8 +215,8 @@ func (d profile) healthOnce(ctx context.Context, report *upgradeReport, pid int)
 		return errors.New("节点未就绪，或虚拟地址、成员版本与磁盘配置不一致")
 	}
 	r, err := d.read()
-	if err != nil || r.Owner() != report.OwnerID || r.Version != state.Version || state.Owner != r.Members[0].Name {
-		return errors.New("无法核对当前建网者及成员版本")
+	if err != nil || r.Owner() != report.OwnerID || r.Version != state.Version || len(r.Members) == 0 || state.Shared != r.Shared() || state.Owner != r.Members[0].Name {
+		return errors.New("无法核对网络身份、管理模式及成员版本")
 	}
 	me, ok := r.Find(report.DeviceID)
 	if !ok || me.Name != state.Device {

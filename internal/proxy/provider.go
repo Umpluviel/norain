@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"norain.local/norain/internal/identity"
+	"norain.local/norain/internal/network/physical"
 	"norain.local/norain/internal/network/tunnel"
 	"norain.local/norain/internal/resourceguard"
 )
@@ -44,6 +45,7 @@ type Config struct {
 	Members         map[string]Grant
 	Public          Public
 	Tickets         map[string]Ticket
+	AccessHistory   []AccessDecision `json:",omitempty"`
 }
 type Provider struct {
 	ctx           context.Context
@@ -58,6 +60,8 @@ type Provider struct {
 	listeners     []net.Listener
 	virtual       *virtualListener
 	testDial      DialFunc
+	testTLSRoots  *x509.CertPool // nil uses system roots; tests use an isolated local CA
+	certs         certificateManager
 	capture       string
 	captureDNS    []netip.Addr
 	forward       *net.Resolver
@@ -69,8 +73,15 @@ type Provider struct {
 // ValidateProvider checks saved grants against an already verified roster.
 // Unlike startup, it never prunes, creates credentials or opens listeners.
 func ValidateProvider(dir string, r identity.Roster) error {
-	_, err := readProvider(filepath.Join(dir, "provider.key"), r)
-	return err
+	c, err := readProvider(filepath.Join(dir, "provider.key"), r)
+	if err != nil || !c.Public.managed() {
+		return err
+	}
+	record, err := readTLS(dir)
+	if err != nil || len(record.Chain) == 0 || record.Options.public() != c.Public {
+		return errors.New("缺少与托管公网入口匹配的 acme.key，请恢复原证书和私钥")
+	}
+	return nil
 }
 
 func readProvider(path string, r identity.Roster) (Config, error) {
@@ -106,6 +117,9 @@ func readProvider(path string, r identity.Roster) (Config, error) {
 }
 
 func (c Config) validate(r identity.Roster) error {
+	if len(c.AccessHistory) > 32 || (c.Port == 0 && len(c.AccessHistory) != 0) {
+		return errors.New("出口审批记录与注册状态不符")
+	}
 	if c.Version > r.Version {
 		return errors.New("provider.key 授权版本高于本地成员表，请先恢复最新的签名成员表")
 	}
@@ -117,6 +131,9 @@ func (c Config) validate(r identity.Roster) error {
 	}
 	if c.Port == 40663 {
 		return errors.New("端口已用于成员服务")
+	}
+	if physical.IsSharedInterface(c.Interface) {
+		return errors.New("共享虚拟网卡不能用作物理出口")
 	}
 	if c.Version == 0 || c.Name == "" || len(c.Name) > 80 || strings.ContainsAny(c.Name, ",\r\n") {
 		return errors.New("provider.key 出口版本或名称无效")
@@ -158,6 +175,7 @@ func (c Config) validate(r identity.Roster) error {
 func NewProvider(ctx context.Context, t *tunnel.Tunnel, r identity.Roster, dir string) (*Provider, error) {
 	me, _ := r.ByIP(t.IP)
 	p := &Provider{ctx: ctx, t: t, me: me, roster: r, file: filepath.Join(dir, "provider.key")}
+	p.certs.record, p.certs.loadError = readTLS(dir)
 	cfg, e := readProvider(p.file, r)
 	if e != nil {
 		return nil, e
@@ -177,6 +195,11 @@ func NewProvider(ctx context.Context, t *tunnel.Tunnel, r identity.Roster, dir s
 		}
 	}
 	p.syncFirewall(false)
+	if cfg.Public.managed() && p.autoStart() {
+		p.mu.Lock()
+		p.scheduleRenewalLocked()
+		p.mu.Unlock()
+	}
 	return p, nil
 }
 
@@ -218,6 +241,7 @@ func (p *Provider) Config() Config {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	c := p.cfg
+	c.AccessHistory = slices.Clone(c.AccessHistory)
 	c.Members = map[string]Grant{}
 	c.Tickets = map[string]Ticket{}
 	for id, g := range p.cfg.Members {
@@ -230,10 +254,13 @@ func (p *Provider) Config() Config {
 }
 func (p *Provider) Close() {
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.certs.closed = true
+	p.cancelOrderLocked()
 	p.close()
 	p.releaseVirtual()
 	p.syncFirewall(true)
+	p.mu.Unlock()
+	p.certs.work.Wait()
 }
 func (p *Provider) close() {
 	if p.stop != nil {
@@ -244,6 +271,7 @@ func (p *Provider) close() {
 		l.Close()
 	}
 	p.listeners = nil
+	p.certs.live = nil
 	p.pauseVirtual()
 	p.cfg = Config{}
 }
@@ -290,6 +318,7 @@ func (p *Provider) Configure(port uint16, name, iface string, ids []string, pub 
 			name = p.me.Name
 		}
 		next = Config{Version: p.roster.Version, Port: port, Interface: iface, Name: name, Members: map[string]Grant{}, Tickets: map[string]Ticket{}, Public: pub}
+		next.AccessHistory = old.AccessHistory
 		if pub.Host != "" && pub == old.Public {
 			next.Tickets = old.Tickets
 		}
@@ -314,12 +343,26 @@ func (p *Provider) Configure(port uint16, name, iface string, ids []string, pub 
 			next.Members[id] = g
 		}
 	}
+	if err := p.replaceConfigLocked(next, old); err != nil {
+		return err
+	}
+	// A late CA reply must never bring back a withdrawn public entrance.
+	p.cancelOrderLocked()
+	if next.Public.managed() {
+		p.scheduleRenewalLocked()
+	}
+	return nil
+}
+
+// The caller holds p.mu. Apply the same rollback and listener restart rules to
+// local configuration changes and owner-approved member authorization changes.
+func (p *Provider) replaceConfigLocked(next, old Config) error {
 	if err := next.validate(p.roster); err != nil {
 		return err
 	}
 	p.close()
 	var e error
-	if port != 0 {
+	if next.Port != 0 {
 		e = p.start(next)
 	}
 	if e == nil {
@@ -430,6 +473,10 @@ func (p *Provider) start(c Config) error {
 			p.close()
 			return e
 		}
+		if slices.ContainsFunc(ips, identity.IsVirtualIP) {
+			p.close()
+			return errors.New("公网地址不能指向本机虚拟网络")
+		}
 		excluded = append(excluded, ips...)
 	}
 	dial := p.forwardDial(c.Interface, excluded)
@@ -461,8 +508,11 @@ func (c Public) bindIP() (netip.Addr, error) {
 		return netip.Addr{}, errors.New("需要两个不同的 TLS 端口")
 	}
 	ip, e := netip.ParseAddr(c.Bind)
-	if e != nil || !ip.IsGlobalUnicast() || identity.Subnet.Contains(ip.Unmap()) {
+	if e != nil || !ip.IsGlobalUnicast() || identity.IsVirtualIP(ip) {
 		return netip.Addr{}, errors.New("请指定物理网卡的监听地址")
+	}
+	if host, err := netip.ParseAddr(c.Host); err == nil && identity.IsVirtualIP(host) {
+		return netip.Addr{}, errors.New("请指定外部可达的公网地址")
 	}
 	if c.Cert == "" || c.Key == "" {
 		return netip.Addr{}, errors.New("请指定公网入口的 TLS 证书和密钥")
@@ -475,26 +525,10 @@ func (p *Provider) startPublic(ctx context.Context, c Public, srv *Server) error
 	if e != nil {
 		return e
 	}
-	cert, e := tls.LoadX509KeyPair(c.Cert, c.Key)
+	cfg, e := p.publicTLSConfig(c)
 	if e != nil {
 		return e
 	}
-	chain := x509.NewCertPool()
-	for _, b := range cert.Certificate[1:] {
-		ca, e := x509.ParseCertificate(b)
-		if e != nil {
-			return e
-		}
-		chain.AddCert(ca)
-	}
-	leaf, e := x509.ParseCertificate(cert.Certificate[0])
-	if e != nil {
-		return e
-	}
-	if _, e = leaf.Verify(x509.VerifyOptions{DNSName: c.Host, Intermediates: chain}); e != nil {
-		return e
-	}
-	cfg := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
 	listen := func(port uint16) (net.Listener, error) {
 		return tls.Listen("tcp", netip.AddrPortFrom(ip, port).String(), cfg)
 	}
@@ -525,33 +559,51 @@ func (p *Provider) subscription(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.mu.RLock()
-	defer p.mu.RUnlock()
 	for _, t := range p.cfg.Tickets {
 		if r.URL.Path != "/s/"+t.Token {
 			continue
 		}
+		name, pub := p.cfg.Name, p.cfg.Public
+		p.mu.RUnlock() // Never hold the provider lock while sending a large response.
 		w.Header().Set("Content-Type", "application/yaml")
-		w.Write(Subscription(p.cfg.Name, p.cfg.Public.Host, p.cfg.Public.Port, t.Grant, true))
+		w.Write(Subscription(name, pub.Host, pub.Port, t.Grant, true))
 		return
 	}
+	p.mu.RUnlock()
 	http.NotFound(w, r)
 }
-func Subscription(name, host string, port uint16, g Grant, public bool) []byte {
-	// JSON is also valid YAML and preserves user-supplied labels as data.
-	node := map[string]any{"name": name, "type": "socks5", "server": host, "port": port, "username": g.User, "password": g.Password, "udp": !public}
-	if public {
-		node["tls"] = true
-		node["sni"] = host
-		node["skip-cert-verify"] = false
+func (p *Provider) ExportSubscription(label string) ([]byte, error) {
+	p.mu.RLock()
+	t, ok := p.cfg.Tickets[label]
+	name, pub := p.cfg.Name, p.cfg.Public
+	p.mu.RUnlock()
+	if !ok || pub.Host == "" {
+		return nil, errors.New("未找到有效的公网订阅授权")
 	}
-	v, _ := json.MarshalIndent(map[string]any{"proxies": []any{node}, "rules": []string{"MATCH," + name}}, "", "  ")
-	return v
+	return Subscription(name, pub.Host, pub.Port, t.Grant, true), nil
 }
+
 func (p *Provider) Issue(ctx context.Context, label string) (string, error) {
-	cfg := p.Config()
-	pub := cfg.Public
-	if pub.Host == "" || label == "" {
+	return p.issueTicket(ctx, label, false)
+}
+
+func (p *Provider) Reissue(ctx context.Context, label string) (string, error) {
+	return p.issueTicket(ctx, label, true)
+}
+
+func (p *Provider) issueTicket(ctx context.Context, label string, replace bool) (string, error) {
+	p.mu.RLock()
+	pub := p.cfg.Public
+	old, exists := p.cfg.Tickets[label]
+	p.mu.RUnlock()
+	if pub.Host == "" || strings.TrimSpace(label) == "" || strings.ContainsAny(label, "\r\n") {
 		return "", errors.New("请先设置受信任的 TLS 公网入口并指定授权名称")
+	}
+	if exists && !replace {
+		return "", errors.New("授权名称已存在，请用 reissue 重签")
+	}
+	if !exists && replace {
+		return "", errors.New("授权不存在，无法重签")
 	}
 	base := "https://" + net.JoinHostPort(pub.Host, strconv.Itoa(int(pub.HTTPS)))
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -560,7 +612,8 @@ func (p *Provider) Issue(ctx context.Context, label string) (string, error) {
 	if e != nil {
 		return "", e
 	}
-	h := http.Client{Transport: &http.Transport{DisableKeepAlives: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	verifiedTLS := &tls.Config{RootCAs: p.testTLSRoots, ServerName: pub.Host, MinVersion: tls.VersionTLS12}
+	h := http.Client{Transport: &http.Transport{DisableKeepAlives: true, TLSClientConfig: verifiedTLS}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	res, e := h.Do(req)
 	if e != nil {
 		return "", e
@@ -569,7 +622,7 @@ func (p *Provider) Issue(ctx context.Context, label string) (string, error) {
 	if res.StatusCode != 204 {
 		return "", errors.New("订阅入口不可用")
 	}
-	d := tls.Dialer{Config: &tls.Config{ServerName: pub.Host, MinVersion: tls.VersionTLS12}}
+	d := tls.Dialer{Config: verifiedTLS}
 	c, e := d.DialContext(ctx, "tcp", net.JoinHostPort(pub.Host, strconv.Itoa(int(pub.Port))))
 	if e != nil {
 		return "", e
@@ -588,13 +641,20 @@ func (p *Provider) Issue(ctx context.Context, label string) (string, error) {
 	if pub != p.cfg.Public {
 		return "", errors.New("入口已变更")
 	}
-	if _, ok := p.cfg.Tickets[label]; ok {
-		return "", errors.New("授权名称已存在")
+	if current, ok := p.cfg.Tickets[label]; ok != exists || current != old {
+		return "", errors.New("核对公网入口时授权已变更，请重新确认")
 	}
 	t := Ticket{label, rand.Text(), Grant{rand.Text(), rand.Text()}}
+	if p.cfg.Tickets == nil {
+		p.cfg.Tickets = make(map[string]Ticket)
+	}
 	p.cfg.Tickets[label] = t
 	if e = identity.Write(p.file, p.cfg); e != nil {
-		delete(p.cfg.Tickets, label)
+		if exists {
+			p.cfg.Tickets[label] = old
+		} else {
+			delete(p.cfg.Tickets, label)
+		}
 		return "", e
 	}
 	return base + "/s/" + t.Token, nil

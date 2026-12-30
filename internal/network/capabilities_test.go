@@ -62,6 +62,16 @@ func waitControlRow(t *testing.T, n *Node, peer netip.Addr, ready func(Status) b
 	return Status{}
 }
 
+func TestGovernanceNegotiation(t *testing.T) {
+	k, r := group(t, 2, true)
+	a := start(t, k[0], r, Options{Family: "4"})
+	b := start(t, k[1], r, Options{Family: "4"})
+	s := waitControlRow(t, a, b.me.IP, func(s Status) bool { return s.Negotiation == "negotiated" })
+	if !slices.Contains(s.Capabilities, "roster-authority-v1") {
+		t.Fatalf("missing signed membership authority capability: %+v", s.Capabilities)
+	}
+}
+
 func TestNegotiatedRecoveryWithoutOwner(t *testing.T) {
 	keys, r := group(t, 1, false)
 	for i, name := range []string{"Bridge", "Listener", "Client"} {
@@ -101,7 +111,7 @@ func TestNegotiatedRecoveryWithoutOwner(t *testing.T) {
 	manual.Store(true)
 	row := waitControlRow(t, client, listener.me.IP, func(s Status) bool { return s.Control && s.Negotiation == "negotiated" })
 	if row.ControlSource != "discovered" || row.ProgramVersion != "3.0.2-dev.2" || row.ProtocolVersion != ProtocolVersion ||
-		!slices.Equal(row.Capabilities, []string{endpointFeature}) {
+		!slices.Equal(row.Capabilities, []string{endpointFeature, "roster-authority-v1", "roster-shared-v2"}) {
 		t.Fatalf("discovery or negotiation lost: %+v", row)
 	}
 	bridge.Close()

@@ -14,6 +14,7 @@ import (
 
 const Default = "default"
 const Directory = "networks"
+const ArchiveDirectory = "networks-archive"
 
 var validName = regexp.MustCompile(`^[a-zA-Z0-9_一-鿿][a-zA-Z0-9_一-鿿-]{0,31}$`)
 var reservedName = regexp.MustCompile(`^(DEFAULT|CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$`)
@@ -85,8 +86,8 @@ func checkFiles(dir string) error {
 		// Users may keep other files and folders in a profile. Only names
 		// the application opens as state have to be regular files.
 		switch name {
-		case "device.key", "provider.key", "control.key", "network.nri", "membership.guard",
-			"core.lock", "write.lock", "node-errors.log", "status.json", "networks-run.json",
+		case "device.key", "provider.key", "app-proxy.key", "acme.key", "control.key", "network.nri", "membership.guard",
+			"core.lock", "write.lock", "write.guard", "node-errors.log", "status.json", "networks-run.json", "shared-adapter-slots.json",
 			"proxy-settings.json", "transfers.json", "manual-proxy-lease.json", "dns-lease.json",
 			"routes-recovery.json", "desktop-reconnect", "desktop-tray-exit", "provider-paused", "control-cache.json", "desktop-retry", "tun-name.txt", "enhanced-rules.txt":
 		default:
@@ -106,7 +107,7 @@ func checkFiles(dir string) error {
 		// direct commands at a different profile, while the log is appended
 		// in place and could write through to an unrelated file.
 		switch name {
-		case "device.key", "control.key", "provider.key", "node-errors.log":
+		case "device.key", "control.key", "provider.key", "app-proxy.key", "acme.key", "node-errors.log":
 			shared, err := hardLinked(filepath.Join(dir, entry.Name()), info)
 			if errors.Is(err, os.ErrNotExist) {
 				continue
@@ -123,8 +124,29 @@ func checkFiles(dir string) error {
 // case-sensitive filesystem it is possible to create names that collide after
 // copying the installation to Windows, so reject ambiguous catalogs everywhere.
 func Children(base string) (map[string]string, error) {
+	return catalog(base, Directory)
+}
+
+func Archived(base string) (map[string]string, error) {
+	return catalog(base, ArchiveDirectory)
+}
+
+// Archive entries must never be loaded as a live -dir profile.
+func IsArchived(path string) bool {
+	under := func(p string) bool {
+		return strings.EqualFold(filepath.Base(filepath.Dir(filepath.Clean(p))), ArchiveDirectory)
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil || under(abs) {
+		return true
+	}
+	resolved, err := ResolveDirectory(abs)
+	return err == nil && under(resolved)
+}
+
+func catalog(base, folder string) (map[string]string, error) {
 	result := make(map[string]string)
-	dir := filepath.Join(base, Directory)
+	dir := filepath.Join(base, folder)
 	if err := realDirectory(dir); err != nil {
 		if os.IsNotExist(err) {
 			return result, nil

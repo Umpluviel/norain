@@ -23,16 +23,25 @@ func (d profile) recoverNetwork(args []string) error {
 		return err
 	}
 	if f.NArg() != 0 || (!*apply || *force) && *rule != "" {
-		return errors.New("用法 recover [-apply [-rule GUID]] | recover -force")
+		return errors.New("用法 recover [-apply [-rule GUID]] | recover -force [-apply]")
 	}
 	var err error
 	if *force {
+		if !*apply {
+			fmt.Println(forceWarning)
+			fmt.Println("仅预览。确认后使用 norain3 recover -force -apply")
+			return nil
+		}
 		err = d.forceRecovery()
 	} else {
 		err = d.repairOffline(*apply, *rule, *ui)
 	}
 	if *ui {
-		notifyResult("网络恢复", err)
+		if *force {
+			notifyResult(forceResult, err)
+		} else {
+			notifyResult("网络恢复", err)
+		}
 	}
 	return err
 }
@@ -60,23 +69,16 @@ func (d profile) repairOffline(apply bool, rule string, ui bool) (result error) 
 			return e
 		}
 		defer lock.Close()
-		if e = d.checkParentLock(); e != nil {
-			return e
-		}
+		return d.locked(func() error { return d.repairLocked(true, true, rule, ui) })
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	return d.repairLocked(exists, true, rule, ui)
+	return d.repairLocked(false, true, rule, ui)
 }
 
 // Only inspect unrecorded rules after all known leases have been processed.
-// An existing profile must be locked by the caller.
+// The caller holds both the core and write locks for each existing profile.
 func (d profile) repairLocked(exists, inspectOrphans bool, rule string, ui bool) (result error) {
-	if exists {
-		if _, e := os.Lstat(d.path("write.lock")); !os.IsNotExist(e) {
-			return errors.New("配置正在写入或升级，请稍后再试")
-		}
-	}
 	name := d.tunnelName()
 	lease, err := resourceguard.AcquireSystem(name)
 	if err != nil {
@@ -87,7 +89,11 @@ func (d profile) repairLocked(exists, inspectOrphans bool, rule string, ui bool)
 }
 
 func (d profile) recoverRecorded(name string) error {
-	return errors.Join(app.DisableSavedProxy(string(d)), proxy.RecoverDNS(string(d), name), proxy.RecoverRoutes(string(d), name), proxy.RecoverManualProxy(string(d)))
+	return errors.Join(proxy.RecoverDNS(string(d), name), d.recoverNonDNS(name))
+}
+
+func (d profile) recoverNonDNS(name string) error {
+	return errors.Join(app.DisableSavedProxy(string(d)), proxy.RecoverRoutes(string(d), name), proxy.RecoverManualProxy(string(d)))
 }
 
 func (d profile) tunnelName() string {

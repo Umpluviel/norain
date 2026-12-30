@@ -47,7 +47,7 @@ func (d profile) selectNetwork(name string) (profile, error) {
 	return child, nil
 }
 
-const networkCatalogUsage = "用法 norain3 networks add <名称> | list [-json] | status [-json] | start [-loopback] [-family 4|6] | stop"
+const networkCatalogUsage = "用法 norain3 networks add <名称> | list [-json] | status [-json] | start [-loopback] [-family 4|6] | stop | tun -map <名称=编号> ... [-apply] | archived [-json] | archive|restore <名称> [-apply] | delete <名称> [-apply -device-id 指纹或none]"
 
 func (d profile) networks(ctx context.Context, args []string) error {
 	if len(args) == 0 {
@@ -57,6 +57,12 @@ func (d profile) networks(ctx context.Context, args []string) error {
 		return err
 	}
 	switch args[0] {
+	case "tun":
+		return d.sharedCommand(ctx, args[1:])
+	case "archive", "remove", "restore", "delete":
+		return d.changeArchive(args)
+	case "archived":
+		return d.listArchived(args)
 	case "add":
 		if len(args) != 2 {
 			return errors.New(networkCatalogUsage)
@@ -81,7 +87,7 @@ func (d profile) networks(ctx context.Context, args []string) error {
 			return json.NewEncoder(os.Stdout).Encode(rows)
 		}
 		for _, row := range rows {
-			fmt.Printf("%-16s %-8s online=%t managed=%t device=%s ip=%s version=%d %s\n", row.Name, row.State, row.Online, row.Managed, row.Device, row.IP, row.RosterVersion, row.Error)
+			fmt.Printf("%-16s %-8s online=%t managed=%t device=%s ip=%s version=%d shared=%t %s\n", row.Name, row.State, row.Online, row.Managed, row.Device, row.IP, row.RosterVersion, row.Shared, row.Error)
 		}
 		return nil
 	case "start", "stop":
@@ -92,6 +98,9 @@ func (d profile) networks(ctx context.Context, args []string) error {
 }
 
 type networkRow struct {
+	Slot          byte   `json:"slot,omitempty"`
+	SlotError     string `json:"slot_error,omitempty"`
+	Shared        bool   `json:"shared"`
 	Name          string `json:"name"`
 	State         string `json:"state"`
 	Online        bool   `json:"online"`
@@ -115,6 +124,7 @@ func (d profile) networkRows() ([]networkRow, error) {
 	for _, name := range names {
 		rows = append(rows, children[name].describeNetwork(name))
 	}
+	d.suggestSlots(rows)
 	return rows, nil
 }
 
@@ -150,10 +160,17 @@ func (d profile) describeNetwork(name string) networkRow {
 		return row
 	}
 	row.OwnerID, row.RosterVersion = r.Owner(), r.Version
+	row.Shared = r.Shared()
 	m, ok := r.Find(row.DeviceID)
 	if !ok {
+		if !d.verifiedDeparture(row.DeviceID, r) {
+			row.Error = "本机不在成员表中，未找到匹配的退网记录"
+			return row
+		}
 		row.State = "revoked"
-		row.Error = "本机不在有效成员表中"
+		if r.Dissolved() {
+			row.State = "dissolved"
+		}
 		return row
 	}
 	if !slices.Equal(m.WireKey, k.Device.WireKey) || m.Name != row.Device {
@@ -162,7 +179,7 @@ func (d profile) describeNetwork(name string) networkRow {
 	}
 	row.IP = m.IP.String()
 	row.State = "member"
-	if row.OwnerID == row.DeviceID {
+	if !row.Shared && row.OwnerID == row.DeviceID {
 		row.State = "owner"
 	}
 	if row.Online && ep.PID > 0 && name != networks.Default {

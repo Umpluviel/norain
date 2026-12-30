@@ -71,9 +71,9 @@ func launchMaintenance() bool {
 		}
 		return true
 	}
-	if !confirmRecovery(fmt.Sprintf("强制恢复会停止本机全部 Norain 节点和代理，恢复 Norain 改动的全局网络。未完成的传输会中断，保留程序和身份。继续？\n%s", d)) {
+	if !confirmRecovery(fmt.Sprintf("%s\n%s\n继续？",forceWarning,d)) {
 		return true
 	}
-	notifyResult("强制恢复网络", d.forceRecovery())
+	notifyResult(forceResult, d.forceRecovery())
 	return true
 }

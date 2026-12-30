@@ -229,7 +229,7 @@ func silentAndForce(bin string) {
 	other, _ := launch("/tmp/another", "up")
 	must(os.WriteFile("/tmp/another/proxy-settings.json", []byte(`{"Enabled":true,"OnAvailable":true,"Mode":"global","Interface":"lo","Peer":"auto"}`), 0600))
 	must(os.Remove("/tmp/another/control.key"))
-	call(true, bin, "recover", "-force")
+	call(true, bin, "recover", "-force", "-apply")
 	must(first.Wait())
 	must(child.Wait())
 	must(other.Wait())

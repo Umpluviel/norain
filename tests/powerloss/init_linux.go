@@ -329,7 +329,7 @@ func recoverDisk() {
 		newPID := live()
 		require(newPID != oldPID, "old core still running")
 		target := run(bin, "version")
-		require(target == "Norain 3.3.0", "wrong candidate version: "+target)
+		require(target == "Norain 3.3.1", "wrong candidate version: "+target)
 		fmt.Printf("REUPGRADED %s -> %s elapsed=%s core_sha256=%s device=exact roster=exact IP=10.66.0.1 args=preserved instances=1 pid=%s\n", ver, target, elapsed, wantCore, newPID)
 	}
 	run(bin, "stop")

@@ -152,25 +152,51 @@ func (d profile) forceRecovery() (result error) {
 		}
 	}
 	lease, err := resourceguard.AcquireRecovery()
+	// The adapter process may still be closing its TUN after the last core
+	// has exited. Never proceed without the exclusive system lease.
+	for deadline := time.Now().Add(6 * time.Second); errors.Is(err, resourceguard.ErrBusy) && time.Now().Before(deadline); {
+		time.Sleep(150 * time.Millisecond)
+		lease, err = resourceguard.AcquireRecovery()
+	}
 	if err != nil {
 		return errors.Join(result, err)
 	}
 	defer func() { result = errors.Join(result, lease.Close()) }()
-	for p := range dirs {
-		if err := p.forceProfile(); err != nil {
-			result = errors.Join(result, fmt.Errorf("%s: %w", p, err))
-		}
-	}
-	// Without a journal require every independent Norain marker and recheck
-	// the exact identifier and scope again immediately before deletion.
-	result = errors.Join(result, proxy.OrphanDNS(func(id, label string) bool { fmt.Println("核对残留 DNS", label); return true }), proxy.FinishRecovery())
+	result = errors.Join(result, forceProfiles(dirs, resetHostDNS), proxy.FinishRecovery())
 	if result == nil {
-		fmt.Println("已停止 Norain 节点并核对系统 DNS、路由和手动代理，保留程序及身份。")
+		fmt.Println(forceResult)
 	}
 	return result
 }
 
-func (d profile) forceProfile() error {
+// Forced recovery resets all local DNS rules, including orphaned ones. It
+// must not replay a broken per-profile DNS journal or consume it early.
+func forceProfiles(dirs map[profile]bool, reset func() error) (result error) {
+	pending := make(map[profile]func() error)
+	for p := range dirs {
+		err := p.withForceLock(func() error {
+			save, err := p.stageForcedDNS()
+			if save != nil {
+				pending[p] = save
+			}
+			return errors.Join(err, p.recoverNonDNS(p.tunnelName()))
+		})
+		if err != nil {
+			result = errors.Join(result, fmt.Errorf("%s: %w", p, err))
+		}
+	}
+	if err := reset(); err != nil {
+		return errors.Join(result, fmt.Errorf("全局重置未完成，保留 DNS 恢复记录: %w", err))
+	}
+	for p, save := range pending {
+		if err := p.withForceLock(save); err != nil {
+			result = errors.Join(result, fmt.Errorf("%s: 未能隔离 DNS 记录: %w", p, err))
+		}
+	}
+	return result
+}
+
+func (d profile) withForceLock(fn func() error) (result error) {
 	info, err := os.Lstat(string(d))
 	if os.IsNotExist(err) {
 		return nil
@@ -185,12 +211,14 @@ func (d profile) forceProfile() error {
 	if err != nil {
 		return err
 	}
-	defer lock.Close()
-	if _, e := os.Lstat(d.path("write.lock")); !os.IsNotExist(e) {
-		return errors.New("检测到写入或升级操作")
+	defer func() { result = errors.Join(result, lock.Close()) }()
+	writer, e := instancelock.AcquireWriter(string(d))
+	if e != nil {
+		return fmt.Errorf("检测到写入或升级操作: %w", e)
 	}
+	defer func() { result = errors.Join(result, writer.Close()) }()
 	if e := d.checkParentLock(); e != nil {
 		return e
 	}
-	return d.recoverRecorded(d.tunnelName())
+	return fn()
 }

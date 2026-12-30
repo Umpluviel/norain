@@ -7,13 +7,15 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"norain.local/norain/internal/instancelock"
-	"norain.local/norain/internal/networks"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+
+	"norain.local/norain/internal/instancelock"
+	"norain.local/norain/internal/networks"
 )
 
 const inventory = "docs/Norain3-files.md"
@@ -100,7 +102,7 @@ func parseInventory(raw []byte, names []string) (map[string]string, error) {
 func (d profile) uninstall(args []string) (result error) {
 	f := flag.NewFlagSet("uninstall", flag.ContinueOnError)
 	apply := f.Bool("apply", false, "执行卸载")
-	purge := f.Bool("purge", false, "完全卸载，清除全部网络身份、授权及偏好")
+	purge := f.Bool("purge", false, "完全卸载，清除全部网络和归档的身份、授权及偏好")
 	ui := f.Bool("ui", false, "显示卸载结果")
 	root := f.String("root", "", "安装目录")
 	if e := f.Parse(args); e != nil {
@@ -152,52 +154,108 @@ func (d profile) uninstall(args []string) (result error) {
 	}
 	mode := "保留配置卸载"
 	if *purge {
-		mode = "完全卸载，将永久删除主网络和子网络的本机身份、成员表、授权、偏好及传输记录，保留收发的文件"
+		mode = "完全卸载，将永久删除主网络、子网络和已归档网络的本机身份、成员表、授权、偏好及传输记录，保留收发的文件"
 	}
 	fmt.Printf("%s\n程序目录 %s，清单文件 %d 个，配置目录 %s\n", mode, dir, len(paths), d)
 	if !*apply {
 		return nil
 	}
-	if e = networks.CheckRoot(string(d)); e != nil {
+	return d.withUninstallProfiles(*purge, func(active []profile, purgeFiles []string) error {
+		for i, p := range active {
+			if err := p.repairLocked(true, i == len(active)-1, "", false); err != nil {
+				return err
+			}
+		}
+		if err := d.removeProgram(dir, core, exe, same, paths); err != nil {
+			return err
+		}
+		if *purge {
+			if err := clearKnown(purgeFiles); err != nil {
+				return err
+			}
+			fmt.Println("已完全卸载，清除本机网络身份和设置，保留收发的文件。")
+		} else {
+			fmt.Println("已卸载清单内程序文件并保留个人配置")
+		}
+		return nil
+	})
+}
+
+func (d profile) withUninstallProfiles(purge bool, apply func(active []profile, purgeFiles []string) error) error {
+	if e := networks.CheckRoot(string(d)); e != nil {
 		return e
 	}
+	// A core lock alone does not exclude offline commands. Reserve the catalog
+	// before listing it, then all members of the plan before reading any keys.
+	// Unlike a normal initialization, never create a missing profile directory.
+	lockWrite := func(p profile) (*instancelock.Writer, error) {
+		f, err := instancelock.AcquireWriter(string(p))
+		if err != nil {
+			return nil, fmt.Errorf("配置目录缺失、不可写或正在写入，请先核对再卸载: %w", err)
+		}
+		return f, nil
+	}
+	rootLock, e := lockWrite(d)
+	if e != nil {
+		return e
+	}
+	defer rootLock.Close()
 	children, e := d.childNetworks()
 	if e != nil {
 		return e
 	}
-	children["default"] = d
-	for _, p := range children {
-		if busy, err := instancelock.Busy(string(p)); err != nil || busy {
-			return errors.New("请先退出所有网络及升级程序")
+	children[networks.Default] = d
+	active := slices.Sorted(maps.Values(children))
+	all := active
+	if purge {
+		archived, err := d.archivedNetworks()
+		if err != nil {
+			return err
 		}
-		if _, e := os.Lstat(p.path("write.lock")); !os.IsNotExist(e) {
-			return errors.New("检测到写入或升级操作")
-		}
+		all = append(all, slices.Sorted(maps.Values(archived))...)
 	}
-	for _, p := range children {
+	for i, p := range all {
+		if p != d {
+			w, err := lockWrite(p)
+			if err != nil {
+				return err
+			}
+			defer w.Close()
+		}
 		lock, err := instancelock.Acquire(string(p))
 		if err != nil {
 			return err
 		}
 		defer lock.Close()
+		if busy, err := p.legacyRunning(); err != nil || busy {
+			return errors.New("检测到旧节点或无法核实控制端口，未卸载")
+		}
+		if i >= len(active) {
+			if err := p.checkNoLeases(); err != nil {
+				return err
+			}
+		}
 	}
 	var purgeFiles []string
-	if *purge {
-		for _, p := range children {
+	if purge {
+		for i, p := range all {
 			files, e := p.settingsFiles(true)
 			if e != nil {
 				return e
 			}
 			purgeFiles = append(purgeFiles, files...)
+			if i >= len(active) {
+				purgeFiles = append(purgeFiles, p.path(archiveMarker))
+			}
 		}
 	}
-	remaining := len(children)
-	for _, p := range children {
-		remaining--
-		if e = p.repairLocked(true, remaining == 0, "", false); e != nil {
-			return e
-		}
+	if err := checkRemovable(purgeFiles); err != nil {
+		return err
 	}
+	return apply(active, purgeFiles)
+}
+
+func (d profile) removeProgram(dir, core, exe, same string, paths []string) error {
 	// Repeat verification after waiting for locks and DNS recovery.
 	verified, e := removalPlan(dir, core)
 	if e != nil || !slices.Equal(paths, verified) {
@@ -231,13 +289,5 @@ func (d profile) uninstall(args []string) (result error) {
 	// Only empty directories may be removed. Logs, user files and profiles stay.
 	os.Remove(filepath.Join(dir, "docs"))
 	os.Remove(dir)
-	if *purge {
-		if e = clearKnown(purgeFiles); e != nil {
-			return e
-		}
-		fmt.Println("已完全卸载，清除本机网络身份和设置，保留收发的文件。")
-	} else {
-		fmt.Println("已卸载清单内程序文件并保留个人配置")
-	}
 	return nil
 }

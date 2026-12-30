@@ -10,14 +10,14 @@ const os=require('node:os')
 const path=require('node:path')
 const readline=require('node:readline')
 
-async function attached(t,fields={},args=['attach']){
+async function attached(t,fields={},args=['attach'],reply={Message:'OK'}){
   const folder=fs.mkdtempSync(path.join(os.tmpdir(),'norain-attach-'))
   let requests=0
   const server=http.createServer((req,res)=>{
     requests++
     req.resume()
     res.setHeader('Content-Type','application/json')
-    res.end('{"Message":"OK"}')
+    res.end(JSON.stringify(reply))
   })
   const listening=once(server,'listening')
   server.listen(0,'127.0.0.1')
@@ -46,6 +46,13 @@ async function attached(t,fields={},args=['attach']){
   }
 }
 
+test('shared networks never display a privileged founder',{timeout:10000},async t=>{
+  const state={Shared:true,Owner:'first-peer',Device:'me',IP:'10.66.0.3'}
+  const app=await attached(t,{},['attach'],{State:state})
+  const {Summary}= (await app.state()).State
+  assert.match(Summary,/全员共管/)
+  assert.doesNotMatch(Summary,/first-peer|建网者/)
+})
 test('an old core works with only the baseline management API',{timeout:10000},async t=>{
   const app=await attached(t)
   assert.equal(app.hello.DesktopAPI,0)

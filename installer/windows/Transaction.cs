@@ -89,7 +89,7 @@ sealed partial class Setup {
         long total=0;
         foreach(string name in new[]{"device.key","provider.key","network.nri","membership.guard","transfers.json","proxy-settings.json",
                                       "tun-name.txt","enhanced-rules.txt","desktop-reconnect","desktop-tray-exit","provider-paused","manual-proxy-lease.json",
-                                      "dns-lease.json","routes-recovery.json","networks.json"}){
+                                      "dns-lease.json","routes-recovery.json","networks.json","shared-adapter-slots.json"}){
             var file=new FileInfo(Path.Combine(config,name));
             if(file.Exists)total=checked(total+file.Length);
         }
@@ -123,7 +123,7 @@ sealed partial class Setup {
                 if(!File.Exists(Path.Combine(Dir,"norain.profile")))return false;
                 var now=DateTime.UtcNow;
                 var entry=new {
-                    installer="3.3.0",finished_utc=now.ToString("o"),
+                    installer="3.3.1",finished_utc=now.ToString("o"),
                     elapsed_ms=Math.Max(0,(now.Ticks-BeganUtc)/TimeSpan.TicksPerMillisecond),
                     running_before=Node!=null,desktop=Node!=null&&Node.Desktop,
                     peers_before=Before==null?0:Before.peers_online,

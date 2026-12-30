@@ -99,6 +99,8 @@ namespace Norain {
         public int Port, HTTPS;
     }
     public sealed class Snapshot {
+        public bool Shared;
+        public TLSStatus TLS;
         public bool AutomaticExit, StartupSupported, HasProxyPolicy, LegacyProxy, AutoProxy, ProxyPending, RequestTunnel, AutoProvider, RegisteredProvider;
         public string StartupStatus;
         public string SelectedExit,SelectionReason,PhysicalInterface,BypassError,ProxyPreferenceError;
@@ -117,6 +119,7 @@ namespace Norain {
         }
     }
     public sealed class Reply {
+        public TLSStatus TLS;
         public string Message,Error;
         public bool Ended,CleanShutdown,DesktopReconnect;
         public int DesktopAPI;

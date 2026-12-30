@@ -172,9 +172,11 @@ func (d profile) repairFiles(args []string) (result error) {
 				return e
 			}
 			defer lock.Close()
-			if _, e = os.Lstat(p.path("write.lock")); !os.IsNotExist(e) {
+			w, e := instancelock.AcquireWriter(string(p))
+			if e != nil {
 				return errors.New("配置正在更新，请稍后再试")
 			}
+			defer w.Close()
 		}
 	} else if !os.IsNotExist(e) {
 		return e

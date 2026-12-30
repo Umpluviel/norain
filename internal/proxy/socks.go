@@ -54,6 +54,9 @@ func egressWithResolver(iface string, excluded []netip.Addr, resolver *net.Resol
 
 func checkedEgress(iface string, excluded []netip.Addr, resolver *net.Resolver, check func() error) DialFunc {
 	return func(ctx context.Context, proto, target string) (net.Conn, error) {
+		if physical.IsSharedInterface(iface) {
+			return nil, errForwardChanged
+		}
 		ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		defer cancel()
 		host, port, e := net.SplitHostPort(target)
@@ -110,7 +113,7 @@ func checkedEgress(iface string, excluded []netip.Addr, resolver *net.Resolver, 
 				}
 				for _, a := range addrs {
 					p, e := netip.ParsePrefix(a.String())
-					if e != nil || p.Addr().Is4() != ip.Is4() || !p.Addr().IsGlobalUnicast() || identity.Subnet.Contains(p.Addr()) {
+					if e != nil || p.Addr().Is4() != ip.Is4() || !physical.Underlay(p.Addr()) {
 						continue
 					}
 					if proto == "tcp" {

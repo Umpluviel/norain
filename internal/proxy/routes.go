@@ -17,6 +17,7 @@ import (
 
 	child "norain.local/norain/internal/command"
 	"norain.local/norain/internal/identity"
+	"norain.local/norain/internal/network/physical"
 	"norain.local/norain/internal/resourceguard"
 )
 
@@ -97,7 +98,7 @@ func (r *RouteSet) Close() error {
 }
 func InstallRoutes(dir, iface, tunName string, bypass []netip.Addr, capture []netip.Prefix) (*RouteSet, error) {
 	dev, e := net.InterfaceByName(iface)
-	if e != nil || dev.Flags&net.FlagLoopback != 0 || strings.EqualFold(iface, tunName) || dev.Flags&net.FlagUp == 0 {
+	if e != nil || dev.Flags&net.FlagLoopback != 0 || strings.EqualFold(iface, tunName) || physical.IsSharedInterface(dev.Name) || dev.Flags&net.FlagUp == 0 {
 		return nil, errors.New("请选择已连接的物理网卡")
 	}
 	tun, e := net.InterfaceByName(tunName)
@@ -108,7 +109,9 @@ func InstallRoutes(dir, iface, tunName string, bypass []netip.Addr, capture []ne
 		capture = []netip.Prefix{netip.MustParsePrefix("0.0.0.0/1"), netip.MustParsePrefix("128.0.0.0/1"), netip.MustParsePrefix("::/1"), netip.MustParsePrefix("8000::/1")}
 	}
 	for _, p := range capture {
-		if !p.IsValid() || p.Bits() < 1 || p.Addr().Is4In6() || p != p.Masked() || p.Bits() >= identity.Subnet.Bits() && identity.Subnet.Contains(p.Addr()) {
+		if !p.IsValid() || p.Bits() < 1 || p.Addr().Is4In6() || p != p.Masked() ||
+			p.Bits() >= identity.Subnet.Bits() && identity.Subnet.Contains(p.Addr()) ||
+			p.Bits() >= identity.SharedSubnet.Bits() && identity.SharedSubnet.Contains(p.Addr()) {
 			return nil, errors.New("invalid capture range")
 		}
 	}
@@ -121,7 +124,9 @@ func InstallRoutes(dir, iface, tunName string, bypass []netip.Addr, capture []ne
 	}
 	r := &RouteSet{tunName: tunName, tunIndex: tun.Index, journal: journal, dev: dev, capture: capture, static: map[netip.Addr]bool{}, hot: map[netip.Addr]*RouteSet{}, gateway: map[int]string{}}
 	for _, ip := range bypass {
-		r.static[ip] = true
+		if physical.Underlay(ip) && ip.Zone() == "" {
+			r.static[ip] = true
+		}
 	}
 	for _, family := range []int{4, 6} {
 		var dst []string
@@ -135,7 +140,7 @@ func InstallRoutes(dir, iface, tunName string, bypass []netip.Addr, capture []ne
 		}
 		var hosts []string
 		for _, ip := range bypass {
-			if !ip.IsGlobalUnicast() || ip.Is4() != (family == 4) || identity.Subnet.Contains(ip) {
+			if !r.static[ip] || ip.Is4() != (family == 4) {
 				continue
 			}
 			h := netip.PrefixFrom(ip, ip.BitLen()).String()
@@ -220,7 +225,7 @@ func (r *RouteSet) linux(family int, dev *net.Interface, dst, hosts []string) er
 			continue
 		}
 		ip := p.Addr()
-		if !ip.IsGlobalUnicast() || ip.Is4() != (family == 4) || identity.Subnet.Contains(ip) || ip == netip.MustParsePrefix(proxyV6).Addr() {
+		if !physical.Underlay(ip) || ip.Is4() != (family == 4) {
 			continue
 		}
 		if e = addRule("from", "", ip); e != nil {
